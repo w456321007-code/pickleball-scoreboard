@@ -1,16 +1,20 @@
 /**
- * PickleVision Court Geometry & Color Utilities
+ * PickleVision Court Geometry, Projective Homography & Color Utilities
  * Pure ES module with zero DOM dependencies (runs in Browser & Node.js).
  *
- * Supports three court coverage modes:
- * - 'full':       4-corner quad spans full court, net midline divides left/right halves.
- * - 'left_half':  4-corner quad spans ONLY left half-court (TR->BR edge is the net).
- *                 Bounces past the net into the right half-court are ignored by this camera.
- * - 'right_half': 4-corner quad spans ONLY right half-court (TL->BL edge is the net).
- *                 Bounces past the net into the left half-court are ignored by this camera.
+ * Official USA Pickleball Court Dimensions:
+ * - Full court: 44 ft (1341.12 cm) long x 20 ft (609.6 cm) wide
+ * - Half court: 22 ft (670.56 cm) long x 20 ft (609.6 cm) wide
+ * - Non-Volley Zone (Kitchen): 7 ft (213.36 cm) from net on each side
+ * - Official ball radius: ~1.45 in (~3.7 cm) -> line contact tolerance
  */
 
 export const VALID_COVERAGE_MODES = ['full', 'left_half', 'right_half'];
+
+export const COURT_LENGTH_FULL_CM = 1341.12; // 44 ft
+export const COURT_LENGTH_HALF_CM = 670.56;  // 22 ft
+export const COURT_WIDTH_CM = 609.6;         // 20 ft
+export const BALL_LINE_TOLERANCE_CM = 4.2;   // Ball radius (~3.7cm) + half line width margin
 
 export const DEFAULT_COURT_QUAD = {
   tl: { x: 0.14, y: 0.30 },
@@ -48,13 +52,125 @@ export function getDefaultQuadForCoverage(coverageMode = 'full') {
   return cloneQuad(DEFAULT_COURT_QUAD);
 }
 
+/* ==========================================================================
+   3x3 Projective Homography (DLT Solver via Gaussian Elimination)
+   Maps between Screen normalized coords (x, y) and Canonical Court coords (u, v) in [0,1]x[0,1]
+   ========================================================================== */
+
+function solveLinear8(A, b) {
+  const n = 8;
+  const M = A.map((row, i) => [...row, b[i]]);
+
+  for (let col = 0; col < n; col++) {
+    // Partial pivoting
+    let maxRow = col;
+    let maxVal = Math.abs(M[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(M[r][col]);
+      if (v > maxVal) {
+        maxVal = v;
+        maxRow = r;
+      }
+    }
+    if (maxVal < 1e-12) return null;
+    if (maxRow !== col) {
+      const tmp = M[col];
+      M[col] = M[maxRow];
+      M[maxRow] = tmp;
+    }
+
+    const pivot = M[col][col];
+    for (let j = col; j <= n; j++) M[col][j] /= pivot;
+
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      if (Math.abs(factor) < 1e-15) continue;
+      for (let j = col; j <= n; j++) {
+        M[r][j] -= factor * M[col][j];
+      }
+    }
+  }
+
+  return M.map((row) => row[n]);
+}
+
 /**
- * Compute court net line endpoints according to coverageMode.
- * - full:       center midline (top-mid -> bottom-mid) with optional offset (-0.15..0.15)
- * - left_half:  right edge of quad (TR -> BR)
- * - right_half: left edge of quad (TL -> BL)
+ * Compute 3x3 homography H mapping 4 source points -> 4 destination points.
+ * Returns flat 9-element Float64Array [h0..h7, 1], or null if degenerate.
  */
-export function getNetMidline(quad, offset = 0, coverageMode = 'full') {
+export function computeHomography(srcPts, dstPts) {
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const sx = srcPts[i].x;
+    const sy = srcPts[i].y;
+    const dx = dstPts[i].x;
+    const dy = dstPts[i].y;
+
+    A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]);
+    b.push(dx);
+    A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]);
+    b.push(dy);
+  }
+
+  const h = solveLinear8(A, b);
+  if (!h) return null;
+  return new Float64Array([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]);
+}
+
+export function applyHomography(H, pt) {
+  const w = H[6] * pt.x + H[7] * pt.y + H[8];
+  if (Math.abs(w) < 1e-10) return null;
+  return {
+    x: (H[0] * pt.x + H[1] * pt.y + H[2]) / w,
+    y: (H[3] * pt.x + H[4] * pt.y + H[5]) / w,
+  };
+}
+
+const UNIT_SQUARE = [
+  { x: 0, y: 0 }, // tl
+  { x: 1, y: 0 }, // tr
+  { x: 1, y: 1 }, // br
+  { x: 0, y: 1 }, // bl
+];
+
+/**
+ * Build both forward (screen -> court UV) and inverse (court UV -> screen) homographies for a quad.
+ */
+export function buildCourtHomography(quad) {
+  const screenPts = [quad.tl, quad.tr, quad.br, quad.bl];
+  const screenToCourt = computeHomography(screenPts, UNIT_SQUARE);
+  const courtToScreen = computeHomography(UNIT_SQUARE, screenPts);
+  return { screenToCourt, courtToScreen };
+}
+
+/**
+ * Project a screen point into canonical court UV [0,1]x[0,1] and physical centimeters.
+ */
+export function screenToCourtMetric(point, quad, coverageMode = 'full', cachedH = null) {
+  const H = cachedH?.screenToCourt || buildCourtHomography(quad).screenToCourt;
+  if (!H) return null;
+  const uv = applyHomography(H, point);
+  if (!uv) return null;
+
+  const lengthCm = coverageMode === 'full' ? COURT_LENGTH_FULL_CM : COURT_LENGTH_HALF_CM;
+  const widthCm = COURT_WIDTH_CM;
+
+  return {
+    u: uv.x,
+    v: uv.y,
+    xCm: uv.x * lengthCm,
+    yCm: uv.y * widthCm,
+    lengthCm,
+    widthCm,
+  };
+}
+
+/**
+ * Compute court net line endpoints using true projective homography (falls back to linear if degenerate).
+ */
+export function getNetMidline(quad, offset = 0, coverageMode = 'full', cachedH = null) {
   if (coverageMode === 'left_half') {
     return {
       top: { x: quad.tr.x, y: quad.tr.y },
@@ -67,7 +183,15 @@ export function getNetMidline(quad, offset = 0, coverageMode = 'full') {
       bottom: { x: quad.bl.x, y: quad.bl.y },
     };
   }
+
   const t = Math.max(0.2, Math.min(0.8, 0.5 + offset));
+  const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
+  if (invH) {
+    const top = applyHomography(invH, { x: t, y: 0 });
+    const bottom = applyHomography(invH, { x: t, y: 1 });
+    if (top && bottom) return { top, bottom };
+  }
+
   return {
     top: {
       x: quad.tl.x + (quad.tr.x - quad.tl.x) * t,
@@ -81,43 +205,56 @@ export function getNetMidline(quad, offset = 0, coverageMode = 'full') {
 }
 
 /**
- * Compute Non-Volley Zone (Kitchen) lines (official 7ft / 22ft ≈ 0.318 of each half-court).
+ * Compute Non-Volley Zone (Kitchen) lines via projective homography so perspective foreshortening is accurate.
  */
-export function getKitchenLines(quad, netOffset = 0, coverageMode = 'full') {
-  const lerpLine = (t) => ({
-    top: {
-      x: quad.tl.x + (quad.tr.x - quad.tl.x) * t,
-      y: quad.tl.y + (quad.tr.y - quad.tl.y) * t,
-    },
-    bottom: {
-      x: quad.bl.x + (quad.br.x - quad.bl.x) * t,
-      y: quad.bl.y + (quad.br.y - quad.bl.y) * t,
-    },
-  });
+export function getKitchenLines(quad, netOffset = 0, coverageMode = 'full', cachedH = null) {
+  const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
+  const projectLine = (u) => {
+    if (invH) {
+      const top = applyHomography(invH, { x: u, y: 0 });
+      const bottom = applyHomography(invH, { x: u, y: 1 });
+      if (top && bottom) return { top, bottom };
+    }
+    return {
+      top: {
+        x: quad.tl.x + (quad.tr.x - quad.tl.x) * u,
+        y: quad.tl.y + (quad.tr.y - quad.tl.y) * u,
+      },
+      bottom: {
+        x: quad.bl.x + (quad.br.x - quad.bl.x) * u,
+        y: quad.bl.y + (quad.br.y - quad.bl.y) * u,
+      },
+    };
+  };
 
   if (coverageMode === 'left_half') {
-    // Net is at u=1.0, kitchen line is at u = 1 - 7/22 ≈ 0.682
-    return { left: lerpLine(1 - 7 / 22), right: null };
+    return { left: projectLine(1 - 7 / 22), right: null };
   }
   if (coverageMode === 'right_half') {
-    // Net is at u=0.0, kitchen line is at u = 7/22 ≈ 0.318
-    return { left: null, right: lerpLine(7 / 22) };
+    return { left: null, right: projectLine(7 / 22) };
   }
 
   const tNet = Math.max(0.2, Math.min(0.8, 0.5 + netOffset));
-  const halfKitchen = 0.5 * (7 / 22); // ≈ 0.159
-  const tLeft = Math.max(0.05, tNet - halfKitchen);
-  const tRight = Math.min(0.95, tNet + halfKitchen);
-
+  const halfKitchen = 0.5 * (7 / 22);
   return {
-    left: lerpLine(tLeft),
-    right: lerpLine(tRight),
+    left: projectLine(Math.max(0.05, tNet - halfKitchen)),
+    right: projectLine(Math.min(0.95, tNet + halfKitchen)),
   };
 }
 
+export function pointToSegmentDistance(p, a, b) {
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq < 1e-12) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq));
+  const px = a.x + t * abx;
+  const py = a.y + t * aby;
+  return Math.hypot(p.x - px, p.y - py);
+}
+
 /**
- * Ray-casting point-in-polygon check for the 4-corner court quad.
- * Points on the boundary are treated as IN (official pickleball: ball touching the line is IN).
+ * Ray-casting point-in-polygon check (touching line = IN).
  */
 export function isPointInCourt(point, quad, lineTolerance = 0.004) {
   const poly = [quad.tl, quad.tr, quad.br, quad.bl];
@@ -145,20 +282,6 @@ export function isPointInCourt(point, quad, lineTolerance = 0.004) {
   return inside;
 }
 
-export function pointToSegmentDistance(p, a, b) {
-  const abx = b.x - a.x;
-  const aby = b.y - a.y;
-  const lenSq = abx * abx + aby * aby;
-  if (lenSq < 1e-12) return Math.hypot(p.x - a.x, p.y - a.y);
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq));
-  const px = a.x + t * abx;
-  const py = a.y + t * aby;
-  return Math.hypot(p.x - px, p.y - py);
-}
-
-/**
- * Minimum distance from point to the court polygon edges (0 if inside).
- */
 export function distanceOutsideCourt(point, quad) {
   if (isPointInCourt(point, quad)) return 0;
   const poly = [quad.tl, quad.tr, quad.br, quad.bl];
@@ -170,15 +293,8 @@ export function distanceOutsideCourt(point, quad) {
   return minDist;
 }
 
-/**
- * Determine whether a point lies on the 'left' or 'right' side of the net line.
- * In screen coords (x right, y down):
- *   vector top->bottom points downward (+y).
- *   If point is to the LEFT of the line, cross product is POSITIVE (>= 0).
- *   If point is to the RIGHT of the line, cross product is NEGATIVE (< 0).
- */
-export function getPointCourtSide(point, quad, netOffset = 0, coverageMode = 'full') {
-  const net = getNetMidline(quad, netOffset, coverageMode);
+export function getPointCourtSide(point, quad, netOffset = 0, coverageMode = 'full', cachedH = null) {
+  const net = getNetMidline(quad, netOffset, coverageMode, cachedH);
   const dx = net.bottom.x - net.top.x;
   const dy = net.bottom.y - net.top.y;
   const cross = dx * (point.y - net.top.y) - dy * (point.x - net.top.x);
@@ -186,30 +302,49 @@ export function getPointCourtSide(point, quad, netOffset = 0, coverageMode = 'fu
 }
 
 /**
- * Classify a bounce point relative to the calibrated court and coverage mode.
- * In half-court modes, bounces landing across the net on the opposite half-court are ignored
- * so the dedicated opposite-half camera handles them without false OUT calls.
+ * Classify a bounce point using Projective Homography metric court coordinates.
+ * Returns IN/OUT status, physical margin in centimeters (positive = inside, negative = outside),
+ * and across-net filtering in split half-court modes.
  */
 export function classifyBounce(
   point,
   quad,
   netOffset = 0,
   outMaxMargin = 0.25,
-  coverageMode = 'full'
+  coverageMode = 'full',
+  cachedH = null
 ) {
-  const side = getPointCourtSide(point, quad, netOffset, coverageMode);
+  const side = getPointCourtSide(point, quad, netOffset, coverageMode, cachedH);
 
-  // In split half-court modes, ignore bounces that belong to the opposite half-court across the net
   if (coverageMode === 'left_half' && side === 'right') {
-    return { isIn: false, isOut: false, ignored: true, acrossNet: true, side, distOut: 0 };
+    return { isIn: false, isOut: false, ignored: true, acrossNet: true, side, distOut: 0, marginCm: 0 };
   }
   if (coverageMode === 'right_half' && side === 'left') {
-    return { isIn: false, isOut: false, ignored: true, acrossNet: true, side, distOut: 0 };
+    return { isIn: false, isOut: false, ignored: true, acrossNet: true, side, distOut: 0, marginCm: 0 };
   }
 
-  const isIn = isPointInCourt(point, quad);
-  const distOut = isIn ? 0 : distanceOutsideCourt(point, quad);
-  const isValidOut = !isIn && distOut <= outMaxMargin;
+  const metric = screenToCourtMetric(point, quad, coverageMode, cachedH);
+  const distOutScreen = distanceOutsideCourt(point, quad);
+
+  let isIn;
+  let marginCm = 0;
+
+  if (metric) {
+    // Distance inside each boundary in cm (negative means outside that edge)
+    const dLeft = metric.xCm;
+    const dRight = metric.lengthCm - metric.xCm;
+    const dTop = metric.yCm;
+    const dBottom = metric.widthCm - metric.yCm;
+
+    // Signed distance to nearest perimeter line (positive = IN, negative = OUT)
+    marginCm = Math.min(dLeft, dRight, dTop, dBottom);
+    // Official rule: ball touching the line (within ball radius tolerance) is IN!
+    isIn = marginCm >= -BALL_LINE_TOLERANCE_CM;
+  } else {
+    isIn = isPointInCourt(point, quad);
+  }
+
+  const isValidOut = !isIn && distOutScreen <= outMaxMargin;
 
   return {
     isIn,
@@ -217,13 +352,12 @@ export function classifyBounce(
     ignored: !isIn && !isValidOut,
     acrossNet: false,
     side: coverageMode === 'left_half' ? 'left' : coverageMode === 'right_half' ? 'right' : side,
-    distOut,
+    distOut: isIn ? 0 : distOutScreen,
+    marginCm: Math.round(marginCm),
+    courtUV: metric ? { u: metric.u, v: metric.v } : null,
   };
 }
 
-/**
- * Convert RGB (0..255) to HSV (h: 0..360, s: 0..1, v: 0..1).
- */
 export function rgbToHsv(r, g, b) {
   const rn = r / 255;
   const gn = g / 255;
@@ -250,9 +384,6 @@ export function rgbToHsv(r, g, b) {
   return { h, s, v };
 }
 
-/**
- * Shortest angular distance on the 360° hue circle.
- */
 export function hueDistance(h1, h2) {
   const d = Math.abs(h1 - h2) % 360;
   return d > 180 ? 360 - d : d;

@@ -106,16 +106,16 @@ export class CourtSimulator {
       this.activeBall = {
         elapsed: 0,
         segments: [
-          { x0: 0.24, y0: 0.59, x1: 0.965, y1: 0.56, peakLift: 0.22, duration: 0.66 },
-          { x0: 0.965, y0: 0.56, x1: 0.995, y1: 0.60, peakLift: 0.11, duration: 0.35 },
+          { x0: 0.24, y0: 0.59, x1: 0.945, y1: 0.56, peakLift: 0.22, duration: 0.66 },
+          { x0: 0.945, y0: 0.56, x1: 0.985, y1: 0.59, peakLift: 0.09, duration: 0.34 },
         ],
       };
     } else if (type === 'out_left') {
       this.activeBall = {
         elapsed: 0,
         segments: [
-          { x0: 0.76, y0: 0.59, x1: 0.035, y1: 0.56, peakLift: 0.22, duration: 0.66 },
-          { x0: 0.035, y0: 0.56, x1: 0.005, y1: 0.60, peakLift: 0.11, duration: 0.35 },
+          { x0: 0.76, y0: 0.59, x1: 0.055, y1: 0.56, peakLift: 0.22, duration: 0.66 },
+          { x0: 0.055, y0: 0.56, x1: 0.015, y1: 0.59, peakLift: 0.09, duration: 0.34 },
         ],
       };
     }

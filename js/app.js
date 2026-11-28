@@ -54,6 +54,7 @@ class PickleVisionApp {
     // App runtime state
     this.sourceMode = 'sim'; // 'sim' | 'camera' | 'video'
     this.actionMode = this.prefs.actionMode || 'auto'; // 'auto' | 'confirm'
+    this.borderlineConfirm = this.prefs.borderlineConfirm !== false;
     this.facingMode = 'environment'; // 'environment' | 'user'
     this.cameraStream = null;
     this.videoObjectUrl = null;
@@ -107,11 +108,14 @@ class PickleVisionApp {
         soundEnabled: this.audio.soundEnabled,
         voiceEnabled: this.audio.voiceEnabled,
         actionMode: this.actionMode,
+        borderlineConfirm: this.borderlineConfirm,
         courtQuad: this.vision.courtQuad,
         visionConfig: {
           coverageMode: this.vision.config.coverageMode,
           ballTrackingEnabled: this.vision.config.ballTrackingEnabled,
           gestureEnabled: this.vision.config.gestureEnabled,
+          highResRoiEnabled: this.vision.config.highResRoiEnabled,
+          paddleHitFilterEnabled: this.vision.config.paddleHitFilterEnabled,
           hueCenter: this.vision.config.hueCenter,
           hueTolerance: this.vision.config.hueTolerance,
           motionThreshold: this.vision.config.motionThreshold,
@@ -224,6 +228,9 @@ class PickleVisionApp {
       btnActionConfirm: $('btnActionConfirm'),
       chkBallTrack: $('chkBallTrack'),
       chkGesture: $('chkGesture'),
+      chkHighResRoi: $('chkHighResRoi'),
+      chkPaddleFilter: $('chkPaddleFilter'),
+      chkBorderlineConfirm: $('chkBorderlineConfirm'),
       sliderHue: $('sliderHue'),
       valHue: $('valHue'),
       sliderHueTol: $('sliderHueTol'),
@@ -531,6 +538,18 @@ class PickleVisionApp {
     this.el.chkGesture.addEventListener('change', (e) => {
       this.vision.updateConfig({ gestureEnabled: e.target.checked });
       if (e.target.checked) this.vision.resetBackgroundModel();
+      this._savePrefs();
+    });
+    this.el.chkHighResRoi.addEventListener('change', (e) => {
+      this.vision.updateConfig({ highResRoiEnabled: e.target.checked });
+      this._savePrefs();
+    });
+    this.el.chkPaddleFilter.addEventListener('change', (e) => {
+      this.vision.updateConfig({ paddleHitFilterEnabled: e.target.checked });
+      this._savePrefs();
+    });
+    this.el.chkBorderlineConfirm.addEventListener('change', (e) => {
+      this.borderlineConfirm = e.target.checked;
       this._savePrefs();
     });
 
@@ -967,6 +986,9 @@ class PickleVisionApp {
 
     this.el.chkBallTrack.checked = cfg.ballTrackingEnabled;
     this.el.chkGesture.checked = cfg.gestureEnabled;
+    this.el.chkHighResRoi.checked = cfg.highResRoiEnabled !== false;
+    this.el.chkPaddleFilter.checked = cfg.paddleHitFilterEnabled !== false;
+    this.el.chkBorderlineConfirm.checked = this.borderlineConfirm;
     this.el.sliderHue.value = String(cfg.hueCenter);
     this.el.valHue.textContent = `${cfg.hueCenter}°`;
     this.el.colorSwatch.style.background = `hsl(${cfg.hueCenter}, 88%, 55%)`;
@@ -1160,8 +1182,16 @@ class PickleVisionApp {
       this.audio.playOutFault();
     }
 
-    if (this.actionMode === 'confirm') {
-      this._showConfirmBar(ev, camLabel);
+    const needsConfirm =
+      this.actionMode === 'confirm' ||
+      (this.borderlineConfirm && ev.isBorderline && ev.kind !== 'gesture');
+
+    if (needsConfirm) {
+      const badge =
+        ev.isBorderline && this.actionMode !== 'confirm'
+          ? `${camLabel ? camLabel + ' · ' : ''}壓線／低信心確認`
+          : camLabel;
+      this._showConfirmBar(ev, badge);
     } else {
       this._applyVisionEvent(ev, true);
     }
@@ -1526,9 +1556,12 @@ class PickleVisionApp {
       );
 
       this.el.telemetryFps.textContent = `${this.vision.stats.fps} FPS`;
-      this.el.telemetryBall.textContent = this.vision.stats.ballDetected
-        ? `球體：鎖定 (${this.vision.stats.ballPixels}px)`
-        : '球體：搜尋中';
+      if (this.vision.stats.ballDetected) {
+        const stageLabel = this.vision.stats.trackingStage === 'roi_hires' ? 'HD-ROI 鎖定' : '粗搜鎖定';
+        this.el.telemetryBall.textContent = `${stageLabel} (${this.vision.stats.ballPixels}px)`;
+      } else {
+        this.el.telemetryBall.textContent = '球體：搜尋中';
+      }
       this.el.telemetryBall.classList.toggle('detected', this.vision.stats.ballDetected);
       this.el.telemetryLastEvent.textContent = this.vision.stats.lastEventText;
 

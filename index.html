@@ -295,6 +295,18 @@
             <input id="chkGesture" type="checkbox" checked />
             <span>舉手手勢區域辨識（左上/右上/正上）</span>
           </label>
+          <label class="switch-item">
+            <input id="chkHighResRoi" type="checkbox" checked />
+            <span>高解析局部 ROI 精準追蹤（2× 解析度 + 圓形度過濾）</span>
+          </label>
+          <label class="switch-item">
+            <input id="chkPaddleFilter" type="checkbox" checked />
+            <span>排除揮拍折返誤判（區分擊球與真實落地）</span>
+          </label>
+          <label class="switch-item">
+            <input id="chkBorderlineConfirm" type="checkbox" checked />
+            <span>壓線／低信心自動改彈出確認（防止邊線誤判）</span>
+          </label>
         </div>
 
         <div class="slider-group">

@@ -1,19 +1,20 @@
 /**
- * PickleVision Hybrid Browser Vision Engine
- * Pure Canvas 2D pixel processing (zero external libraries or WASM).
+ * PickleVision Precision Browser Vision Engine (Pure Canvas 2D, Zero External Models)
  *
- * Capabilities:
- * 1. Ball & Landing Tracker:
+ * Upgraded High-Precision CV Pipeline:
+ * 1. Two-Stage Ball Tracker:
+ *    - Stage 1 (Global 320x180): HSV + frame-diff motion + circularity filter for acquisition
+ *    - Stage 2 (High-Res 96x96 ROI @ 2x linear / 4x pixel density): Physics-predicted local crop
+ *      directly from full-res video/canvas with connected-component circularity & sub-pixel centroid
+ * 2. Projective Homography Court Mapping (3x3 DLT):
+ *    - True perspective kitchen/net projection & physical centimeter (cm) line-call margins
  *    - Supports 'full', 'left_half', and 'right_half' split-court coverage modes
- *    - HSV optic yellow-green segmentation + frame-to-frame motion mask
- *    - Grid-cluster blob detection rejecting stationary objects & noise
- *    - Trajectory tracking & vertical velocity bounce detector
- *    - 4-corner calibrated court IN/OUT & same-side double-bounce dead-ball calls
- *    - Instant line-call bounce snapshot capture (~12 KB JPEG) for Hawk-Eye replay & P2P sync
- * 2. Raised-Hand Gesture Zones (Top-Left, Top-Center Undo, Top-Right):
- *    - Adaptive EMA running background subtraction (freezes during active hold)
- *    - Automatically focuses on active half-court zones when in left_half / right_half mode
- *    - Configurable hold duration (~1.1s) & global cooldown (~2.5s)
+ * 3. Sub-Frame Parabolic Bounce Solver + Ground-Bounce vs Paddle-Hit Discriminator:
+ *    - Intersects falling & rising trajectories for sub-frame impact (x*, y*)
+ *    - Rejects paddle volleys/returns (horizontal vx reversal or kinetic energy spike)
+ *    - Outputs calibrated confidence score (0..1) + High-Res Hawk-Eye bounce snapshot
+ * 4. Raised-Hand Gesture Zones (Top-Left, Top-Center Undo, Top-Right):
+ *    - Adaptive EMA running background subtraction + hold progress + cooldown lock
  */
 
 import {
@@ -21,6 +22,7 @@ import {
   VALID_COVERAGE_MODES,
   cloneQuad,
   getDefaultQuadForCoverage,
+  buildCourtHomography,
   classifyBounce,
   getNetMidline,
   getKitchenLines,
@@ -28,6 +30,12 @@ import {
   rgbToHsv,
   hueDistance,
 } from './geometry.js';
+
+import {
+  evaluateBallBlob,
+  predictNextBallPosition,
+  analyzeBouncePhysics,
+} from './trajectory.js';
 
 export const GESTURE_ZONES = [
   {
@@ -55,14 +63,27 @@ export const GESTURE_ZONES = [
 
 export class VisionEngine {
   constructor(options = {}) {
+    // Stage-1 Global coarse buffer
     this.procWidth = options.procWidth || 320;
     this.procHeight = options.procHeight || 180;
 
-    // Offscreen processing canvas
     this.procCanvas = document.createElement('canvas');
     this.procCanvas.width = this.procWidth;
     this.procCanvas.height = this.procHeight;
     this.procCtx = this.procCanvas.getContext('2d', { willReadFrequently: true });
+
+    // Stage-2 High-Res local ROI buffer (samples 96x96 window at ~640x360 equivalent resolution)
+    this.roiSize = 96;
+    this.roiRefWidth = 640;
+    this.roiRefHeight = 360;
+    this.roiCanvas = document.createElement('canvas');
+    this.roiCanvas.width = this.roiSize;
+    this.roiCanvas.height = this.roiSize;
+    this.roiCtx = this.roiCanvas.getContext('2d', { willReadFrequently: true });
+    this.roiVisited = new Uint8Array(this.roiSize * this.roiSize);
+    this.roiMask = new Uint8Array(this.roiSize * this.roiSize);
+    this.roiQueue = new Int32Array(this.roiSize * this.roiSize);
+    this.activeRoiRect = null; // Normalized { x, y, w, h } for visual HUD
 
     // Optional debug mask canvas
     this.maskCanvas = document.createElement('canvas');
@@ -71,10 +92,10 @@ export class VisionEngine {
     this.maskCtx = this.maskCanvas.getContext('2d');
     this.maskImageData = this.maskCtx.createImageData(this.procWidth, this.procHeight);
 
-    // Offscreen snapshot canvas for instant line-call replay thumbnails
+    // High-Res Hawk-Eye Snapshot canvas (360x202)
     this.snapCanvas = document.createElement('canvas');
-    this.snapCanvas.width = 240;
-    this.snapCanvas.height = 135;
+    this.snapCanvas.width = 360;
+    this.snapCanvas.height = 202;
     this.snapCtx = this.snapCanvas.getContext('2d');
 
     const pixelCount = this.procWidth * this.procHeight;
@@ -90,9 +111,11 @@ export class VisionEngine {
 
     // Configurable vision parameters
     this.config = {
-      coverageMode: 'full', // 'full' | 'left_half' | 'right_half'
+      coverageMode: 'full',
       ballTrackingEnabled: true,
       gestureEnabled: true,
+      highResRoiEnabled: true,
+      paddleHitFilterEnabled: true,
       showMask: false,
       hueCenter: 72,
       hueTolerance: 24,
@@ -108,8 +131,10 @@ export class VisionEngine {
       netOffset: 0,
     };
 
-    // Court calibration quad (normalized 0..1)
+    // Court calibration quad & cached 3x3 Projective Homography
     this.courtQuad = cloneQuad(DEFAULT_COURT_QUAD);
+    this._quadSig = '';
+    this._cachedH = null;
 
     // Ball tracking state
     this.trail = [];
@@ -121,6 +146,8 @@ export class VisionEngine {
     this.lastBounceTime = -10;
     this.ballOriginSide = null;
     this.framesSinceBall = 0;
+    this.pendingReversal = null; // Stores pre-impact falling segment awaiting 2 rising frames
+    this._lastSource = null;
 
     // Gesture zone state
     this.gestureStates = {};
@@ -140,12 +167,24 @@ export class VisionEngine {
       fps: 0,
       ballDetected: false,
       ballPixels: 0,
+      trackingStage: 'idle', // 'idle' | 'coarse' | 'roi_hires'
+      lastConfidence: 0,
       lastEventText: '待命中',
     };
     this._fpsFrames = 0;
     this._fpsLastMark = performance.now();
 
     this.onVisionEvent = options.onVisionEvent || (() => {});
+  }
+
+  _getHomography() {
+    const q = this.courtQuad;
+    const sig = `${q.tl.x.toFixed(4)},${q.tl.y.toFixed(4)},${q.tr.x.toFixed(4)},${q.tr.y.toFixed(4)},${q.br.x.toFixed(4)},${q.br.y.toFixed(4)},${q.bl.x.toFixed(4)},${q.bl.y.toFixed(4)}`;
+    if (sig !== this._quadSig || !this._cachedH) {
+      this._quadSig = sig;
+      this._cachedH = buildCourtHomography(q);
+    }
+    return this._cachedH;
   }
 
   getActiveGestureZones() {
@@ -166,6 +205,7 @@ export class VisionEngine {
       this.courtQuad = getDefaultQuadForCoverage(valid);
       this.config.netOffset = 0;
     }
+    this._quadSig = '';
     this.resetTrackingState();
     this.resetBackgroundModel();
   }
@@ -177,6 +217,7 @@ export class VisionEngine {
   resetCourtQuad() {
     this.courtQuad = getDefaultQuadForCoverage(this.config.coverageMode);
     this.config.netOffset = 0;
+    this._quadSig = '';
   }
 
   resetBackgroundModel() {
@@ -198,7 +239,10 @@ export class VisionEngine {
     this.lastBounce = null;
     this.prevVy = 0;
     this.ballOriginSide = null;
+    this.pendingReversal = null;
+    this.activeRoiRect = null;
     this.hasPrevFrame = false;
+    this.stats.trackingStage = 'idle';
   }
 
   sampleColorAt(nx, ny) {
@@ -234,7 +278,7 @@ export class VisionEngine {
   }
 
   /**
-   * Capture a compact annotated JPEG thumbnail at the exact moment of an OUT or Double-Bounce call.
+   * Capture a crisp high-res Hawk-Eye JPEG thumbnail straight from the live source at impact.
    */
   captureBounceSnapshot(impactPoint, badgeText, isIn) {
     try {
@@ -242,9 +286,9 @@ export class VisionEngine {
       const w = this.snapCanvas.width;
       const h = this.snapCanvas.height;
 
-      ctx.drawImage(this.procCanvas, 0, 0, w, h);
+      const drawSrc = this._lastSource || this.procCanvas;
+      ctx.drawImage(drawSrc, 0, 0, w, h);
 
-      // Draw court quad outline
       const q = this.courtQuad;
       ctx.save();
       ctx.beginPath();
@@ -253,19 +297,31 @@ export class VisionEngine {
       ctx.lineTo(q.br.x * w, q.br.y * h);
       ctx.lineTo(q.bl.x * w, q.bl.y * h);
       ctx.closePath();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = 'rgba(200, 241, 53, 0.85)';
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = 'rgba(200, 241, 53, 0.88)';
       ctx.stroke();
 
-      // Impact crosshair
+      // Impact target reticle
       const mx = impactPoint.x * w;
       const my = impactPoint.y * h;
       const color = isIn ? '#22c55e' : '#ef4444';
 
       ctx.beginPath();
-      ctx.arc(mx, my, 10, 0, Math.PI * 2);
-      ctx.lineWidth = 2.2;
+      ctx.arc(mx, my, 12, 0, Math.PI * 2);
+      ctx.lineWidth = 2.4;
       ctx.strokeStyle = color;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(mx - 17, my);
+      ctx.lineTo(mx - 7, my);
+      ctx.moveTo(mx + 7, my);
+      ctx.lineTo(mx + 17, my);
+      ctx.moveTo(mx, my - 17);
+      ctx.lineTo(mx, my - 7);
+      ctx.moveTo(mx, my + 7);
+      ctx.lineTo(mx, my + 17);
+      ctx.lineWidth = 1.6;
       ctx.stroke();
 
       ctx.beginPath();
@@ -273,18 +329,19 @@ export class VisionEngine {
       ctx.fillStyle = '#ffffff';
       ctx.fill();
 
-      // Corner tag
+      // Top status pill
+      ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
+      const tw = Math.min(w - 14, ctx.measureText(badgeText).width + 18);
       ctx.fillStyle = isIn ? 'rgba(22, 163, 74, 0.92)' : 'rgba(220, 38, 38, 0.92)';
-      this._roundRect(ctx, 6, 6, Math.min(w - 12, badgeText.length * 10 + 18), 20, 5);
+      this._roundRect(ctx, 7, 7, tw, 22, 6);
       ctx.fill();
-      ctx.font = '700 10px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(badgeText, 12, 16);
+      ctx.fillText(badgeText, 15, 18);
       ctx.restore();
 
-      return this.snapCanvas.toDataURL('image/jpeg', 0.72);
+      return this.snapCanvas.toDataURL('image/jpeg', 0.76);
     } catch {
       return null;
     }
@@ -298,6 +355,7 @@ export class VisionEngine {
       if (source.readyState < 2 || source.videoWidth === 0) return;
     }
 
+    this._lastSource = source;
     const dt = this.lastFrameTime > 0 ? Math.min(0.12, (nowMs - this.lastFrameTime) / 1000) : 1 / 30;
     this.lastFrameTime = nowMs;
 
@@ -308,15 +366,18 @@ export class VisionEngine {
       this._fpsLastMark = nowMs;
     }
 
+    // Draw coarse frame for motion luma history + gesture ROI + Stage-1 search
     this.procCtx.drawImage(source, 0, 0, w, h);
     const frame = this.procCtx.getImageData(0, 0, w, h);
     const data = frame.data;
 
     if (this.config.ballTrackingEnabled) {
-      this._processBallTracking(data, w, h, nowMs / 1000, dt);
+      this._processBallTracking(source, data, w, h, nowMs / 1000, dt);
     } else {
       this.stats.ballDetected = false;
       this.stats.ballPixels = 0;
+      this.stats.trackingStage = 'idle';
+      this.activeRoiRect = null;
       this.trail = [];
     }
 
@@ -331,27 +392,231 @@ export class VisionEngine {
     }
 
     const nowSec = nowMs / 1000;
-    this.bounceMarkers = this.bounceMarkers.filter((m) => nowSec - m.t < 2.6);
+    this.bounceMarkers = this.bounceMarkers.filter((m) => nowSec - m.t < 2.8);
   }
 
-  _processBallTracking(data, w, h, nowSec, _dt) {
-    const { hueCenter, hueTolerance, minSat, minVal, motionThreshold, showMask, coverageMode } = this.config;
+  _matchBallColor(r, g, b) {
+    const { hueCenter, hueTolerance, minSat, minVal } = this.config;
+    const max = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const v = max / 255;
+    if (v < minVal) return false;
+    const min = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const d = max - min;
+    if (d === 0 || max === 0) return false;
+    if (d / max < minSat) return false;
+
+    let hue;
+    if (max === r) {
+      hue = 60 * (((g - b) / d) % 6);
+    } else if (max === g) {
+      hue = 60 * ((b - r) / d + 2);
+    } else {
+      hue = 60 * ((r - g) / d + 4);
+    }
+    if (hue < 0) hue += 360;
+    return hueDistance(hue, hueCenter) <= hueTolerance;
+  }
+
+  /**
+   * Stage-2 High-Resolution Local ROI Refinement:
+   * Crops a 96x96 patch straight from the full-res source centered on (centerX, centerY),
+   * checks HSV color + coarse motion presence, runs exact connected-component circularity scoring,
+   * and returns sub-pixel centroid { x, y, mass, circularity }.
+   */
+  _refineBallInHighResRoi(source, centerX, centerY, expectedSpeed = 0) {
+    const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
+    const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.height;
+    if (!srcW || !srcH) return null;
+
+    // Normalized ROI window equivalent to 96x96 pixels in a 640x360 frame (0.15 x 0.267 of screen)
+    const normW = this.roiSize / this.roiRefWidth;
+    const normH = this.roiSize / this.roiRefHeight;
+    const rx = Math.max(0, Math.min(1 - normW, centerX - normW * 0.5));
+    const ry = Math.max(0, Math.min(1 - normH, centerY - normH * 0.5));
+
+    const sx = rx * srcW;
+    const sy = ry * srcH;
+    const sw = normW * srcW;
+    const sh = normH * srcH;
+
+    const rs = this.roiSize;
+    this.roiCtx.drawImage(source, sx, sy, sw, sh, 0, 0, rs, rs);
+    const roiData = this.roiCtx.getImageData(0, 0, rs, rs).data;
+
+    const mask = this.roiMask;
+    const visited = this.roiVisited;
+    mask.fill(0);
+    visited.fill(0);
+
+    const prevLuma = this.prevLuma;
+    const pw = this.procWidth;
+    const ph = this.procHeight;
+    const motionThresh = Math.max(8, this.config.motionThreshold * 0.85);
+    let hits = 0;
+
+    for (let y = 0; y < rs; y++) {
+      const ny = ry + (y + 0.5) / rs * normH;
+      const py = Math.min(ph - 1, Math.max(0, Math.floor(ny * ph)));
+      const pRowOff = py * pw;
+      const rRowOff = y * rs;
+
+      for (let x = 0; x < rs; x++) {
+        const idx = rRowOff + x;
+        const p = idx * 4;
+        const r = roiData[p];
+        const g = roiData[p + 1];
+        const b = roiData[p + 2];
+
+        if (!this._matchBallColor(r, g, b)) continue;
+
+        // Cross-check motion against previous coarse frame luma at this normalized coordinate
+        const nx = rx + (x + 0.5) / rs * normW;
+        const px = Math.min(pw - 1, Math.max(0, Math.floor(nx * pw)));
+        const luma = (r * 77 + g * 150 + b * 29) >> 8;
+        const diff = Math.abs(luma - prevLuma[pRowOff + px]);
+        if (this.hasPrevFrame && diff >= motionThresh) {
+          mask[idx] = 1;
+          hits += 1;
+        }
+      }
+    }
+
+    if (hits < 8) return null;
+
+    // Connected-component BFS inside 96x96 ROI for exact circularity & sub-pixel centroid
+    const queue = this.roiQueue;
+    let best = null;
+
+    for (let i = 0; i < rs * rs; i++) {
+      if (!mask[i] || visited[i]) continue;
+
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = i;
+      visited[i] = 1;
+
+      let mass = 0;
+      let sumX = 0;
+      let sumY = 0;
+      let minX = rs;
+      let maxX = 0;
+      let minY = rs;
+      let maxY = 0;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cy = (cur / rs) | 0;
+        const cx = cur - cy * rs;
+        mass += 1;
+        sumX += cx;
+        sumY += cy;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        // 4-neighbor expansion
+        if (cx > 0 && mask[cur - 1] && !visited[cur - 1]) {
+          visited[cur - 1] = 1;
+          queue[tail++] = cur - 1;
+        }
+        if (cx < rs - 1 && mask[cur + 1] && !visited[cur + 1]) {
+          visited[cur + 1] = 1;
+          queue[tail++] = cur + 1;
+        }
+        if (cy > 0 && mask[cur - rs] && !visited[cur - rs]) {
+          visited[cur - rs] = 1;
+          queue[tail++] = cur - rs;
+        }
+        if (cy < rs - 1 && mask[cur + rs] && !visited[cur + rs]) {
+          visited[cur + rs] = 1;
+          queue[tail++] = cur + rs;
+        }
+      }
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const evalRes = evaluateBallBlob({
+        mass,
+        width: bw,
+        height: bh,
+        minMass: 10,
+        maxMass: 900,
+        expectedSpeed,
+      });
+
+      if (!evalRes.valid) continue;
+
+      const normCx = rx + ((sumX / mass + 0.5) / rs) * normW;
+      const normCy = ry + ((sumY / mass + 0.5) / rs) * normH;
+      const distPenalty = 1 / (1 + Math.hypot(normCx - centerX, normCy - centerY) * 10);
+      const totalScore = evalRes.score * distPenalty;
+
+      if (!best || totalScore > best.score) {
+        best = {
+          x: normCx,
+          y: normCy,
+          mass,
+          circularity: evalRes.circularity,
+          score: totalScore,
+          roiRect: { x: rx, y: ry, w: normW, h: normH },
+        };
+      }
+    }
+
+    return best;
+  }
+
+  _processBallTracking(source, data, w, h, nowSec, dt) {
+    const { motionThreshold, showMask, coverageMode, highResRoiEnabled } = this.config;
     const prevLuma = this.prevLuma;
     const hasPrev = this.hasPrevFrame;
     const maskData = showMask ? this.maskImageData.data : null;
 
+    // Try Stage-2 High-Res ROI first if we already have an active ball lock!
+    // (Note: must run BEFORE overwriting prevLuma with current frame!)
+    let detection = null;
+    if (
+      highResRoiEnabled &&
+      hasPrev &&
+      this.lastBall &&
+      this.framesSinceBall <= 3 &&
+      nowSec - this.lastBall.t < 0.2
+    ) {
+      const pred = predictNextBallPosition(this.trail, dt);
+      if (pred) {
+        const roiHit = this._refineBallInHighResRoi(source, pred.x, pred.y, pred.speed);
+        if (roiHit) {
+          detection = {
+            x: roiHit.x,
+            y: roiHit.y,
+            mass: roiHit.mass,
+            circularity: roiHit.circularity,
+            stage: 'roi_hires',
+          };
+          this.activeRoiRect = roiHit.roiRect;
+        }
+      }
+    }
+
+    // Always update prevLuma & run Stage-1 coarse acquisition when ROI missed or showMask is ON
+    const needCoarseSearch = !detection;
     const gridCols = 20;
     const gridRows = 12;
     const cellCount = gridCols * gridRows;
-    const cellMass = new Uint16Array(cellCount);
-    const cellSumX = new Float32Array(cellCount);
-    const cellSumY = new Float32Array(cellCount);
+    const cellMass = needCoarseSearch ? new Uint16Array(cellCount) : null;
+    const cellSumX = needCoarseSearch ? new Float32Array(cellCount) : null;
+    const cellSumY = needCoarseSearch ? new Float32Array(cellCount) : null;
+    const cellMinX = needCoarseSearch ? new Uint16Array(cellCount).fill(w) : null;
+    const cellMaxX = needCoarseSearch ? new Uint16Array(cellCount) : null;
+    const cellMinY = needCoarseSearch ? new Uint16Array(cellCount).fill(h) : null;
+    const cellMaxY = needCoarseSearch ? new Uint16Array(cellCount) : null;
 
     let totalHits = 0;
 
     for (let y = 0; y < h; y++) {
       const rowOff = y * w;
-      const gy = Math.min(gridRows - 1, Math.floor((y * gridRows) / h));
+      const gy = needCoarseSearch ? Math.min(gridRows - 1, Math.floor((y * gridRows) / h)) : 0;
       for (let x = 0; x < w; x++) {
         const idx = rowOff + x;
         const p = idx * 4;
@@ -364,33 +629,20 @@ export class VisionEngine {
         prevLuma[idx] = luma;
 
         let matched = false;
-        if (hasPrev && diff >= motionThreshold) {
-          const max = r > g ? (r > b ? r : b) : g > b ? g : b;
-          const v = max / 255;
-          if (v >= minVal) {
-            const min = r < g ? (r < b ? r : b) : g < b ? g : b;
-            const d = max - min;
-            const s = max === 0 ? 0 : d / max;
-            if (s >= minSat && d > 0) {
-              let hue;
-              if (max === r) {
-                hue = 60 * (((g - b) / d) % 6);
-              } else if (max === g) {
-                hue = 60 * ((b - r) / d + 2);
-              } else {
-                hue = 60 * ((r - g) / d + 4);
-              }
-              if (hue < 0) hue += 360;
-
-              if (hueDistance(hue, hueCenter) <= hueTolerance) {
-                matched = true;
-                totalHits += 1;
-                const gx = Math.min(gridCols - 1, Math.floor((x * gridCols) / w));
-                const cIdx = gy * gridCols + gx;
-                cellMass[cIdx] += 1;
-                cellSumX[cIdx] += x;
-                cellSumY[cIdx] += y;
-              }
+        if ((needCoarseSearch || maskData) && hasPrev && diff >= motionThreshold) {
+          if (this._matchBallColor(r, g, b)) {
+            matched = true;
+            totalHits += 1;
+            if (needCoarseSearch) {
+              const gx = Math.min(gridCols - 1, Math.floor((x * gridCols) / w));
+              const cIdx = gy * gridCols + gx;
+              cellMass[cIdx] += 1;
+              cellSumX[cIdx] += x;
+              cellSumY[cIdx] += y;
+              if (x < cellMinX[cIdx]) cellMinX[cIdx] = x;
+              if (x > cellMaxX[cIdx]) cellMaxX[cIdx] = x;
+              if (y < cellMinY[cIdx]) cellMinY[cIdx] = y;
+              if (y > cellMaxY[cIdx]) cellMaxY[cIdx] = y;
             }
           }
         }
@@ -414,83 +666,119 @@ export class VisionEngine {
     }
 
     this.hasPrevFrame = true;
-    this.stats.ballPixels = totalHits;
-
     if (showMask) {
       this.maskCtx.putImageData(this.maskImageData, 0, 0);
     }
 
-    let bestScore = 0;
-    let bestCx = 0;
-    let bestCy = 0;
-    let bestMass = 0;
+    // Stage-1 coarse cluster search with circularity check
+    if (needCoarseSearch) {
+      this.activeRoiRect = null;
+      let bestScore = 0;
+      let bestCandidate = null;
 
-    for (let gy = 0; gy < gridRows; gy++) {
-      for (let gx = 0; gx < gridCols; gx++) {
-        const centerMass = cellMass[gy * gridCols + gx];
-        if (centerMass < 3) continue;
+      for (let gy = 0; gy < gridRows; gy++) {
+        for (let gx = 0; gx < gridCols; gx++) {
+          const centerMass = cellMass[gy * gridCols + gx];
+          if (centerMass < 3) continue;
 
-        let mass = 0;
-        let sx = 0;
-        let sy = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          const ny = gy + dy;
-          if (ny < 0 || ny >= gridRows) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            const nx = gx + dx;
-            if (nx < 0 || nx >= gridCols) continue;
-            const cIdx = ny * gridCols + nx;
-            mass += cellMass[cIdx];
-            sx += cellSumX[cIdx];
-            sy += cellSumY[cIdx];
+          let mass = 0;
+          let sx = 0;
+          let sy = 0;
+          let minX = w;
+          let maxX = 0;
+          let minY = h;
+          let maxY = 0;
+
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = gy + dy;
+            if (ny < 0 || ny >= gridRows) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = gx + dx;
+              if (nx < 0 || nx >= gridCols) continue;
+              const cIdx = ny * gridCols + nx;
+              if (cellMass[cIdx] === 0) continue;
+              mass += cellMass[cIdx];
+              sx += cellSumX[cIdx];
+              sy += cellSumY[cIdx];
+              if (cellMinX[cIdx] < minX) minX = cellMinX[cIdx];
+              if (cellMaxX[cIdx] > maxX) maxX = cellMaxX[cIdx];
+              if (cellMinY[cIdx] < minY) minY = cellMinY[cIdx];
+              if (cellMaxY[cIdx] > maxY) maxY = cellMaxY[cIdx];
+            }
           }
-        }
 
-        if (mass >= 6 && mass <= 460) {
+          const evalRes = evaluateBallBlob({
+            mass,
+            width: maxX - minX + 1,
+            height: maxY - minY + 1,
+            minMass: 5,
+            maxMass: 420,
+          });
+          if (!evalRes.valid) continue;
+
           const cx = sx / mass / w;
           const cy = sy / mass / h;
-
           let continuityBonus = 1;
           if (this.lastBall && nowSec - this.lastBall.t < 0.25) {
-            const dist = Math.hypot(cx - this.lastBall.x, cy - this.lastBall.y);
-            if (dist < 0.18) continuityBonus = 1.6;
+            if (Math.hypot(cx - this.lastBall.x, cy - this.lastBall.y) < 0.18) {
+              continuityBonus = 1.65;
+            }
           }
-          const score = mass * continuityBonus;
+
+          const score = evalRes.score * continuityBonus;
           if (score > bestScore) {
             bestScore = score;
-            bestCx = cx;
-            bestCy = cy;
-            bestMass = mass;
+            bestCandidate = {
+              x: cx,
+              y: cy,
+              mass,
+              circularity: evalRes.circularity,
+              stage: 'coarse',
+            };
           }
         }
       }
+
+      detection = bestCandidate;
     }
 
-    if (bestMass >= 6) {
+    if (detection) {
       this.framesSinceBall = 0;
       this.stats.ballDetected = true;
+      this.stats.ballPixels = detection.stage === 'roi_hires' ? detection.mass : totalHits;
+      this.stats.trackingStage = detection.stage;
 
       let vx = 0;
       let vy = 0;
       if (this.lastBall && nowSec - this.lastBall.t < 0.22) {
         const bdt = Math.max(0.012, nowSec - this.lastBall.t);
-        vx = (bestCx - this.lastBall.x) / bdt;
-        vy = (bestCy - this.lastBall.y) / bdt;
+        vx = (detection.x - this.lastBall.x) / bdt;
+        vy = (detection.y - this.lastBall.y) / bdt;
       }
 
-      const smoothVy = this.lastBall ? this.prevVy * 0.32 + vy * 0.68 : vy;
+      const smoothVy = this.lastBall ? this.prevVy * 0.28 + vy * 0.72 : vy;
       const sample = {
-        x: bestCx,
-        y: bestCy,
+        x: detection.x,
+        y: detection.y,
         vx,
         vy: smoothVy,
-        mass: bestMass,
+        rawVy: vy,
+        mass: detection.mass,
+        circularity: detection.circularity,
+        stage: detection.stage,
         t: nowSec,
       };
 
-      const currSide = getPointCourtSide(sample, this.courtQuad, this.config.netOffset, coverageMode);
+      const H = this._getHomography();
+      const currSide = getPointCourtSide(sample, this.courtQuad, this.config.netOffset, coverageMode, H);
       if (this.lastBall) {
-        const prevSide = getPointCourtSide(this.lastBall, this.courtQuad, this.config.netOffset, coverageMode);
+        const prevSide = getPointCourtSide(
+          this.lastBall,
+          this.courtQuad,
+          this.config.netOffset,
+          coverageMode,
+          H
+        );
         if (prevSide !== currSide) {
           this.ballOriginSide = prevSide;
           this.lastBounce = null;
@@ -499,60 +787,125 @@ export class VisionEngine {
         this.ballOriginSide = currSide;
       }
 
-      this._detectBounce(sample, nowSec);
+      this._updateBounceStateMachine(sample, nowSec);
 
       this.prevVy = smoothVy;
       this.lastBall = sample;
       this.trail.push(sample);
-      if (this.trail.length > 26) {
+      if (this.trail.length > 28) {
         this.trail.shift();
       }
     } else {
       this.framesSinceBall += 1;
       this.stats.ballDetected = false;
+      this.stats.ballPixels = 0;
+      if (this.framesSinceBall > 3) {
+        this.activeRoiRect = null;
+        this.stats.trackingStage = 'idle';
+      }
       if (this.framesSinceBall > 14) {
         this.trail = [];
         this.lastBall = null;
         this.prevVy = 0;
+        this.pendingReversal = null;
       }
     }
   }
 
-  _detectBounce(curr, nowSec) {
+  /**
+   * Two-step Sub-Frame Bounce State Machine:
+   * Step A: Detects vertical velocity reversal using zero-lag rawVy and captures strictly falling points.
+   * Step B: On the next frame (having 2+ post-impact rising points), runs analyzeBouncePhysics()
+   *         to solve exact sub-frame intersection (x*, y*) and filter out paddle returns/volleys.
+   */
+  _updateBounceStateMachine(curr, nowSec) {
+    if (this.pendingReversal) {
+      this.pendingReversal.risingPts.push(curr);
+      if (this.pendingReversal.risingPts.length >= 2) {
+        const { fallingPts, risingPts } = this.pendingReversal;
+        this.pendingReversal = null;
+        this._resolveAnalyzedBounce(fallingPts, risingPts, nowSec);
+      }
+      return;
+    }
+
     if (this.trail.length < 3) return;
     if (nowSec - this.lastBounceTime < 0.16) return;
 
     const p1 = this.trail[this.trail.length - 2];
     const p2 = this.trail[this.trail.length - 1];
 
-    const wasFalling = p1.vy > 0.14 || p2.vy > 0.14;
-    const nowRising = curr.vy < -0.06;
-    const sharpDecel = p2.vy > 0.22 && curr.vy < p2.vy * 0.25 && curr.y >= p1.y - 0.005;
+    const p1Vy = p1.rawVy ?? p1.vy;
+    const p2Vy = p2.rawVy ?? p2.vy;
+    const currVy = curr.rawVy ?? curr.vy;
+
+    const wasFalling = p1Vy > 0.14 || p2Vy > 0.14;
+    const nowRising = currVy < -0.05;
+    const sharpDecel = p2Vy > 0.22 && currVy < p2Vy * 0.25 && curr.y >= p1.y - 0.005;
 
     if (!wasFalling || (!nowRising && !sharpDecel)) return;
 
-    const impact = p2.y >= curr.y ? p2 : curr;
-    this.lastBounceTime = nowSec;
+    // Collect strictly falling points leading into the bounce (exclude flattened vertex if already turning)
+    const recent = this.trail.slice(Math.max(0, this.trail.length - 4));
+    const fallingPts =
+      p2Vy <= 0.08 && recent.length >= 3 ? recent.slice(0, recent.length - 1) : recent.slice(-3);
 
+    this.pendingReversal = {
+      fallingPts,
+      risingPts: p2Vy <= 0.08 ? [p2, curr] : [curr],
+    };
+    if (this.pendingReversal.risingPts.length >= 2) {
+      const { fallingPts: fp, risingPts: rp } = this.pendingReversal;
+      this.pendingReversal = null;
+      this._resolveAnalyzedBounce(fp, rp, nowSec);
+    }
+  }
+
+  _resolveAnalyzedBounce(fallingPts, risingPts, nowSec) {
+    const physics = analyzeBouncePhysics(fallingPts, risingPts);
+
+    if (!physics.isGroundBounce) {
+      if (physics.isPaddleHit && this.config.paddleHitFilterEnabled) {
+        this.stats.lastEventText = '排除揮拍擊球';
+        return;
+      }
+      // If paddle-hit filter is disabled, fall back to lowest point
+      if (this.config.paddleHitFilterEnabled) return;
+    }
+
+    const impact = physics.impact || fallingPts[fallingPts.length - 1];
+    const confidence = physics.confidence || 0.7;
+    this.lastBounceTime = nowSec;
+    this.stats.lastConfidence = confidence;
+
+    const H = this._getHomography();
     const result = classifyBounce(
       impact,
       this.courtQuad,
       this.config.netOffset,
       0.28,
-      this.config.coverageMode
+      this.config.coverageMode,
+      H
     );
     if (result.ignored) return;
+
+    const marginAbs = Math.abs(result.marginCm || 0);
+    const marginTag = result.isIn ? `IN` : `OUT ${marginAbs}cm`;
 
     this.bounceMarkers.push({
       x: impact.x,
       y: impact.y,
       isIn: result.isIn,
       side: result.side,
+      marginCm: result.marginCm,
+      confidence,
       t: nowSec,
-      label: result.isIn ? 'IN' : 'OUT',
+      label: marginTag,
     });
 
     const inCooldown = nowSec - this.lastBallEventTime < this.config.ballEventCooldownSec;
+    const confPct = Math.round(confidence * 100);
+    const isBorderline = confidence < 0.72 || (!result.isIn && marginAbs <= 8);
 
     if (result.isOut) {
       this.lastBounce = null;
@@ -560,16 +913,20 @@ export class VisionEngine {
         this.lastBallEventTime = nowSec;
         const winnerSide = result.side;
         const hitterLabel = winnerSide === 'left' ? '右方擊球出界' : '左方擊球出界';
-        const snapshotDataUrl = this.captureBounceSnapshot(impact, `OUT · ${hitterLabel}`, false);
-        this.stats.lastEventText = `OUT · ${hitterLabel}`;
+        const snapBadge = `OUT +${marginAbs}cm · 信心 ${confPct}%`;
+        const snapshotDataUrl = this.captureBounceSnapshot(impact, snapBadge, false);
+        this.stats.lastEventText = `OUT +${marginAbs}cm (${confPct}%)`;
         this.onVisionEvent({
           kind: 'ball_out',
           action: winnerSide === 'left' ? 'left_score' : 'right_score',
           winnerSide,
           bounceSide: result.side,
           coverageMode: this.config.coverageMode,
-          reason: hitterLabel,
-          detail: `落點出界（OUT），判定${winnerSide === 'left' ? '左方' : '右方'}贏得此球`,
+          confidence,
+          marginCm: result.marginCm,
+          isBorderline,
+          reason: `${hitterLabel}（出界 ${marginAbs}cm）`,
+          detail: `落點出界 ${marginAbs}cm（信心 ${confPct}%），判定${winnerSide === 'left' ? '左方' : '右方'}贏得此球`,
           point: { x: impact.x, y: impact.y },
           snapshotDataUrl,
         });
@@ -589,16 +946,20 @@ export class VisionEngine {
         this.lastBallEventTime = nowSec;
         const winnerSide = result.side === 'left' ? 'right' : 'left';
         const reason = `${result.side === 'left' ? '左區' : '右區'}兩跳死球`;
-        const snapshotDataUrl = this.captureBounceSnapshot(impact, `兩跳 · ${reason}`, true);
-        this.stats.lastEventText = `兩跳 · ${reason}`;
+        const snapBadge = `兩跳死球 · 信心 ${confPct}%`;
+        const snapshotDataUrl = this.captureBounceSnapshot(impact, snapBadge, true);
+        this.stats.lastEventText = `兩跳 · ${reason} (${confPct}%)`;
         this.onVisionEvent({
           kind: 'double_bounce',
           action: winnerSide === 'left' ? 'left_score' : 'right_score',
           winnerSide,
           bounceSide: result.side,
           coverageMode: this.config.coverageMode,
+          confidence,
+          marginCm: result.marginCm,
+          isBorderline: confidence < 0.72,
           reason,
-          detail: `${reason}，判定${winnerSide === 'left' ? '左方' : '右方'}贏得此球`,
+          detail: `${reason}（信心 ${confPct}%），判定${winnerSide === 'left' ? '左方' : '右方'}贏得此球`,
           point: { x: impact.x, y: impact.y },
           snapshotDataUrl,
         });
@@ -611,7 +972,7 @@ export class VisionEngine {
         isIn: true,
         t: nowSec,
       };
-      this.stats.lastEventText = `IN · ${result.side === 'left' ? '左區' : '右區'}第一跳`;
+      this.stats.lastEventText = `IN · ${result.side === 'left' ? '左區' : '右區'}第一跳 (${confPct}%)`;
     }
   }
 
@@ -725,6 +1086,8 @@ export class VisionEngine {
             action: zone.id,
             winnerSide: zone.id === 'left_score' ? 'left' : zone.id === 'right_score' ? 'right' : null,
             coverageMode: this.config.coverageMode,
+            confidence: 0.95,
+            isBorderline: false,
             reason: zone.label,
             detail:
               zone.id === 'undo'
@@ -758,6 +1121,7 @@ export class VisionEngine {
 
     const nowSec = performance.now() / 1000;
     const coverageMode = this.config.coverageMode;
+    const H = this._getHomography();
     ctx.clearRect(0, 0, width, height);
 
     if (this.config.showMask && this.config.ballTrackingEnabled) {
@@ -767,7 +1131,7 @@ export class VisionEngine {
       ctx.restore();
     }
 
-    // 1. Court 4-Corner Calibration Quad + Kitchen + Net Line
+    // 1. Court 4-Corner Calibration Quad + Projective Kitchen + Net Line
     const q = this.courtQuad;
     const pts = {
       tl: { x: q.tl.x * width, y: q.tl.y * height },
@@ -794,8 +1158,8 @@ export class VisionEngine {
     ctx.strokeStyle = calibrationLocked ? 'rgba(200, 241, 53, 0.55)' : 'rgba(200, 241, 53, 0.92)';
     ctx.stroke();
 
-    // Kitchen lines
-    const kitchens = getKitchenLines(q, this.config.netOffset, coverageMode);
+    // Projective Kitchen lines
+    const kitchens = getKitchenLines(q, this.config.netOffset, coverageMode, H);
     ctx.setLineDash([5, 6]);
     ctx.lineWidth = 1.4;
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
@@ -807,8 +1171,8 @@ export class VisionEngine {
       ctx.stroke();
     }
 
-    // Net line (center in full mode, right edge in left_half, left edge in right_half)
-    const net = getNetMidline(q, this.config.netOffset, coverageMode);
+    // Projective Net line
+    const net = getNetMidline(q, this.config.netOffset, coverageMode, H);
     ctx.setLineDash([8, 6]);
     ctx.lineWidth = coverageMode === 'full' ? 2.2 : 3.2;
     ctx.strokeStyle = coverageMode === 'full' ? 'rgba(255, 255, 255, 0.85)' : '#ffffff';
@@ -836,7 +1200,6 @@ export class VisionEngine {
       const midX = (pts.tl.x + pts.tr.x + pts.bl.x + pts.br.x) * 0.25;
       ctx.fillStyle = leftColor;
       ctx.fillText(`🎯 左半場專責 · ${leftTeamName}（右側白虛線對準球網）`, midX, labelY);
-      // Net tag on right edge
       ctx.fillStyle = '#ffffff';
       ctx.fillText('球網 NET', (net.top.x + net.bottom.x) * 0.5 * width - 30, (net.top.y + net.bottom.y) * 0.5 * height);
     } else if (coverageMode === 'right_half') {
@@ -847,7 +1210,6 @@ export class VisionEngine {
       ctx.fillText('球網 NET', (net.top.x + net.bottom.x) * 0.5 * width + 32, (net.top.y + net.bottom.y) * 0.5 * height);
     }
 
-    // Draggable Corner Handles
     if (!calibrationLocked) {
       const handleDefs = [
         { key: 'tl', label: 'TL', pt: pts.tl },
@@ -875,49 +1237,66 @@ export class VisionEngine {
     }
     ctx.restore();
 
-    // 2. Ball Trajectory Trail
-    if (this.config.ballTrackingEnabled && this.trail.length > 0) {
-      ctx.save();
-      for (let i = 1; i < this.trail.length; i++) {
-        const a = this.trail[i - 1];
-        const b = this.trail[i];
-        const alpha = (i / this.trail.length) * 0.9;
-        ctx.beginPath();
-        ctx.moveTo(a.x * width, a.y * height);
-        ctx.lineTo(b.x * width, b.y * height);
-        ctx.lineWidth = 2 + (i / this.trail.length) * 3.5;
-        ctx.strokeStyle = `rgba(200, 241, 53, ${alpha.toFixed(2)})`;
-        ctx.lineCap = 'round';
-        ctx.stroke();
+    // 2. Stage-2 High-Res ROI Window HUD + Ball Trajectory Trail
+    if (this.config.ballTrackingEnabled) {
+      if (this.activeRoiRect && this.framesSinceBall < 3) {
+        const r = this.activeRoiRect;
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = 'rgba(200, 241, 53, 0.55)';
+        ctx.strokeRect(r.x * width, r.y * height, r.w * width, r.h * height);
+        ctx.setLineDash([]);
+        ctx.font = '700 9px -apple-system, sans-serif';
+        ctx.fillStyle = 'rgba(200, 241, 53, 0.85)';
+        ctx.textAlign = 'left';
+        ctx.fillText('HD-ROI', r.x * width + 4, r.y * height + 11);
+        ctx.restore();
       }
 
-      if (this.lastBall && this.framesSinceBall < 4) {
-        const bx = this.lastBall.x * width;
-        const by = this.lastBall.y * height;
-        ctx.beginPath();
-        ctx.arc(bx, by, 13, 0, Math.PI * 2);
-        ctx.lineWidth = 2.5;
-        ctx.strokeStyle = '#c8f135';
-        ctx.stroke();
+      if (this.trail.length > 0) {
+        ctx.save();
+        for (let i = 1; i < this.trail.length; i++) {
+          const a = this.trail[i - 1];
+          const b = this.trail[i];
+          const alpha = (i / this.trail.length) * 0.9;
+          ctx.beginPath();
+          ctx.moveTo(a.x * width, a.y * height);
+          ctx.lineTo(b.x * width, b.y * height);
+          ctx.lineWidth = 2 + (i / this.trail.length) * 3.5;
+          ctx.strokeStyle = `rgba(200, 241, 53, ${alpha.toFixed(2)})`;
+          ctx.lineCap = 'round';
+          ctx.stroke();
+        }
 
-        ctx.beginPath();
-        ctx.arc(bx, by, 4, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
+        if (this.lastBall && this.framesSinceBall < 4) {
+          const bx = this.lastBall.x * width;
+          const by = this.lastBall.y * height;
+          ctx.beginPath();
+          ctx.arc(bx, by, 13, 0, Math.PI * 2);
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = this.lastBall.stage === 'roi_hires' ? '#22c55e' : '#c8f135';
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(bx, by, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
 
-    // 3. Bounce IN / OUT Call Markers
+    // 3. Sub-Frame Bounce IN / OUT Call Markers
     for (const m of this.bounceMarkers) {
       const age = nowSec - m.t;
-      const alpha = Math.max(0, 1 - age / 2.6);
+      const alpha = Math.max(0, 1 - age / 2.8);
       const mx = m.x * width;
       const my = m.y * height;
       const col = m.isIn ? `rgba(34, 197, 94, ${alpha.toFixed(2)})` : `rgba(239, 68, 68, ${alpha.toFixed(2)})`;
 
       ctx.save();
-      const ringR = 10 + Math.min(26, age * 45);
+      const ringR = 10 + Math.min(26, age * 42);
       ctx.beginPath();
       ctx.arc(mx, my, ringR, 0, Math.PI * 2);
       ctx.lineWidth = 2.5;
@@ -939,7 +1318,7 @@ export class VisionEngine {
       ctx.restore();
     }
 
-    // 4. Raised-Hand Gesture ROI Zones (filtered by coverageMode)
+    // 4. Raised-Hand Gesture ROI Zones
     if (this.config.gestureEnabled) {
       const cooldownRem = this.getGestureCooldownRemaining(nowSec);
       const inCooldown = cooldownRem > 0;
