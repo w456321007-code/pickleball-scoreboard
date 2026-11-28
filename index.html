@@ -27,6 +27,10 @@
     </div>
 
     <div class="topbar-actions">
+      <button id="btnMultiCam" class="pill-btn" type="button" title="掃描 QR Code 串連多支手機負責左右半場辨識">
+        <span class="dot" id="multiCamDot"></span>
+        <span id="multiCamBtnText">多機掃碼</span>
+      </button>
       <button id="btnWakeLock" class="pill-btn" type="button" title="防止比賽中途螢幕自動鎖屏">
         <span class="dot" id="wakeLockDot"></span>
         <span>螢幕常亮</span>
@@ -44,6 +48,17 @@
   </header>
 
   <main class="app-shell">
+    <!-- Multi-Phone Sync Live Status Strip (shown when linked) -->
+    <div class="sync-strip" id="syncStrip" hidden>
+      <div class="sync-strip-info">
+        <span class="sync-role-pill" id="syncRolePill">主控計分板</span>
+        <span id="syncSummaryText">房間代碼 PV8K2M · 等待副鏡頭掃碼加入</span>
+      </div>
+      <div class="sync-strip-actions">
+        <button id="btnSyncShowQr" class="btn-chip" type="button">顯示 QR Code</button>
+        <button id="btnSyncLeaveBar" class="btn-danger-ghost" type="button">斷開連線</button>
+      </div>
+    </div>
     <!-- Hero Official Scoreboard -->
     <section class="scoreboard-panel" aria-label="官方即時記分板">
       <div class="scoreboard-grid">
@@ -230,8 +245,13 @@
         <span class="toolbar-hint" id="videoStatusText">支援本地比賽影片即時分析</span>
       </div>
 
-      <!-- Shared Calibration & Eyedropper Bar -->
+      <!-- Shared Calibration, Coverage Mode & Eyedropper Bar -->
       <div class="calibration-bar">
+        <div class="segmented-mini" role="group" aria-label="鏡頭偵測範圍">
+          <button class="seg-mini active" data-coverage="full" type="button">全場</button>
+          <button class="seg-mini" data-coverage="left_half" type="button">左半場專責</button>
+          <button class="seg-mini" data-coverage="right_half" type="button">右半場專責</button>
+        </div>
         <button id="btnEyedropper" class="btn-chip" type="button">
           <span class="swatch" id="colorSwatch"></span>
           <span>吸管取色</span>
@@ -240,6 +260,15 @@
         <button id="btnResetQuad" class="btn-chip" type="button">重設球場框</button>
         <button id="btnRecalBg" class="btn-chip" type="button">重設手勢背景</button>
         <button id="btnShowMask" class="btn-chip" type="button">顯示追蹤遮罩</button>
+      </div>
+
+      <!-- Instant Line-Call Snapshot Replay Strip -->
+      <div class="snapshot-strip" id="snapshotStrip" hidden>
+        <div class="snapshot-strip-head">
+          <span>落點截圖回放（點擊放大檢視壓線）</span>
+          <button id="btnClearSnapshots" class="btn-link-muted" type="button">清除</button>
+        </div>
+        <div class="snapshot-list" id="snapshotList"></div>
       </div>
     </section>
 
@@ -383,6 +412,129 @@
       <button id="btnLedUndo" class="led-action-btn led-btn-neutral" type="button">↶ 復原</button>
       <button id="btnLedSwap" class="led-action-btn led-btn-neutral" type="button">⇄ 換場</button>
       <button id="btnLedRightWin" class="led-action-btn led-btn-right" type="button">右方贏球</button>
+    </div>
+  </div>
+
+  <!-- Multi-Phone QR Pairing & Split-Court Sync Modal -->
+  <div id="multiCamModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="多手機掃碼串連">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2>多手機掃碼串連（左右半場分工）</h2>
+          <p class="modal-sub">每支手機各自跑本地影像辨識，透過 WebRTC P2P 秒速同步落點事件與截圖</p>
+        </div>
+        <button id="btnCloseMultiCam" class="btn-icon-close" type="button" aria-label="關閉">✕</button>
+      </div>
+
+      <div class="segmented-tabs modal-tabs" role="tablist">
+        <button id="tabMcHost" class="seg-tab active" type="button" role="tab" aria-selected="true">
+          建立房間（主控台）
+        </button>
+        <button id="tabMcJoin" class="seg-tab" type="button" role="tab" aria-selected="false">
+          加入房間（副鏡頭）
+        </button>
+      </div>
+
+      <!-- Host Tab -->
+      <div id="panelMcHost" class="modal-body">
+        <div class="room-code-box">
+          <div>
+            <span class="room-code-label">房間代碼</span>
+            <div class="room-code-value" id="hostRoomCode">尚未建立</div>
+          </div>
+          <div class="room-code-btns">
+            <button id="btnStartHost" class="btn-primary-sm" type="button">建立主控房間</button>
+            <button id="btnStopHost" class="btn-danger-ghost" type="button" hidden>結束房間</button>
+          </div>
+        </div>
+
+        <div id="hostQrArea" class="qr-section" hidden>
+          <div class="qr-role-picker">
+            <span class="setting-label">副手機掃描後自動進入：</span>
+            <div class="segmented-mini">
+              <button id="btnQrRoleLeft" class="seg-mini active" type="button">左半場鏡頭</button>
+              <button id="btnQrRoleRight" class="seg-mini" type="button">右半場鏡頭</button>
+            </div>
+          </div>
+
+          <div class="qr-frame">
+            <canvas id="qrCanvas" width="240" height="240"></canvas>
+          </div>
+          <p class="qr-hint" id="qrHintText">
+            用另一支手機的「原生相機」掃描此 QR Code，即自動以<strong>左半場鏡頭</strong>連線！
+          </p>
+
+          <div class="qr-actions">
+            <button id="btnCopyInvite" class="btn-chip" type="button">複製連線網址</button>
+            <button id="btnOpenTestLeft" class="btn-chip btn-chip-blue" type="button">新分頁測試左半場</button>
+            <button id="btnOpenTestRight" class="btn-chip btn-chip-orange" type="button">新分頁測試右半場</button>
+          </div>
+        </div>
+
+        <div class="peers-section">
+          <div class="log-header">
+            <span>已連線裝置</span>
+            <span class="log-count" id="hostPeerCount">0 台</span>
+          </div>
+          <ul class="peer-list" id="hostPeerList">
+            <li class="peer-empty">尚未有副鏡頭連線</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- Join Tab -->
+      <div id="panelMcJoin" class="modal-body" hidden>
+        <div class="setting-row">
+          <label class="setting-label">這支手機負責哪一半場？</label>
+          <div class="segmented-mini">
+            <button id="btnJoinRoleLeft" class="seg-mini active" type="button">左半場鏡頭</button>
+            <button id="btnJoinRoleRight" class="seg-mini" type="button">右半場鏡頭</button>
+          </div>
+        </div>
+
+        <div class="join-input-row">
+          <input
+            id="inputJoinCode"
+            class="code-input"
+            type="text"
+            maxlength="8"
+            placeholder="輸入 6 碼房間代碼（如 PV7K3M）"
+            autocomplete="off"
+          />
+          <button id="btnJoinRoom" class="btn-primary-sm" type="button">連線加入</button>
+        </div>
+
+        <div class="qr-scanner-block">
+          <button id="btnScanQr" class="btn-chip" type="button">📷 開啟鏡頭掃描主機 QR Code</button>
+          <p class="toolbar-hint" id="scanQrStatus">
+            小提示：在 iPhone / Android 直接用系統內建相機掃主機 QR Code 就能一鍵跳轉連線！
+          </p>
+          <div class="scanner-wrap" id="qrScannerWrap" hidden>
+            <video id="qrScanVideo" autoplay playsinline webkit-playsinline muted></video>
+            <button id="btnStopScanQr" class="btn-danger-ghost scanner-stop-btn" type="button">停止掃描</button>
+          </div>
+        </div>
+
+        <div id="joinActiveBox" class="room-code-box" hidden>
+          <div>
+            <span class="room-code-label">目前連線狀態</span>
+            <div class="join-status-text" id="joinStatusText">連線中...</div>
+          </div>
+          <button id="btnLeaveJoin" class="btn-danger-ghost" type="button">斷開連線</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bounce Snapshot Lightbox Modal -->
+  <div id="snapshotModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="落點截圖放大檢視">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <h2 id="snapshotModalTitle">落點截圖回放</h2>
+        <button id="btnCloseSnapshot" class="btn-icon-close" type="button" aria-label="關閉">✕</button>
+      </div>
+      <img id="snapshotModalImg" class="snapshot-preview-img" alt="落點截圖" />
+      <p class="modal-sub" id="snapshotModalMeta"></p>
     </div>
   </div>
 

@@ -4,19 +4,23 @@
  *
  * Capabilities:
  * 1. Ball & Landing Tracker:
+ *    - Supports 'full', 'left_half', and 'right_half' split-court coverage modes
  *    - HSV optic yellow-green segmentation + frame-to-frame motion mask
  *    - Grid-cluster blob detection rejecting stationary objects & noise
  *    - Trajectory tracking & vertical velocity bounce detector
  *    - 4-corner calibrated court IN/OUT & same-side double-bounce dead-ball calls
+ *    - Instant line-call bounce snapshot capture (~12 KB JPEG) for Hawk-Eye replay & P2P sync
  * 2. Raised-Hand Gesture Zones (Top-Left, Top-Center Undo, Top-Right):
  *    - Adaptive EMA running background subtraction (freezes during active hold)
- *    - Configurable hold duration (~1.1s) with real-time progress bar
- *    - Configurable global cooldown (~2.5s) preventing accidental repeat triggers
+ *    - Automatically focuses on active half-court zones when in left_half / right_half mode
+ *    - Configurable hold duration (~1.1s) & global cooldown (~2.5s)
  */
 
 import {
   DEFAULT_COURT_QUAD,
+  VALID_COVERAGE_MODES,
   cloneQuad,
+  getDefaultQuadForCoverage,
   classifyBounce,
   getNetMidline,
   getKitchenLines,
@@ -67,6 +71,12 @@ export class VisionEngine {
     this.maskCtx = this.maskCanvas.getContext('2d');
     this.maskImageData = this.maskCtx.createImageData(this.procWidth, this.procHeight);
 
+    // Offscreen snapshot canvas for instant line-call replay thumbnails
+    this.snapCanvas = document.createElement('canvas');
+    this.snapCanvas.width = 240;
+    this.snapCanvas.height = 135;
+    this.snapCtx = this.snapCanvas.getContext('2d');
+
     const pixelCount = this.procWidth * this.procHeight;
     this.prevLuma = new Uint8Array(pixelCount);
     this.hasPrevFrame = false;
@@ -80,18 +90,19 @@ export class VisionEngine {
 
     // Configurable vision parameters
     this.config = {
+      coverageMode: 'full', // 'full' | 'left_half' | 'right_half'
       ballTrackingEnabled: true,
       gestureEnabled: true,
       showMask: false,
-      hueCenter: 72,       // Optic neon yellow-green pickleball (~65–82°)
-      hueTolerance: 24,    // ±24°
+      hueCenter: 72,
+      hueTolerance: 24,
       minSat: 0.34,
       minVal: 0.38,
-      motionThreshold: 18, // Luma delta to reject stationary objects
+      motionThreshold: 18,
       gestureHoldSec: 1.1,
       gestureCooldownSec: 2.5,
-      gestureSensitivity: 0.17, // Ratio of changed pixels inside ROI
-      gesturePixelDiff: 32,     // Per-channel Manhattan/avg diff vs bg
+      gestureSensitivity: 0.17,
+      gesturePixelDiff: 32,
       ballEventCooldownSec: 2.4,
       doubleBounceWindowSec: 2.1,
       netOffset: 0,
@@ -101,10 +112,10 @@ export class VisionEngine {
     this.courtQuad = cloneQuad(DEFAULT_COURT_QUAD);
 
     // Ball tracking state
-    this.trail = []; // { x, y, t, vy, vx, r }
+    this.trail = [];
     this.lastBall = null;
-    this.lastBounce = null; // { x, y, side, isIn, t }
-    this.bounceMarkers = []; // Visual markers rendered on overlay
+    this.lastBounce = null;
+    this.bounceMarkers = [];
     this.lastBallEventTime = -10;
     this.prevVy = 0;
     this.lastBounceTime = -10;
@@ -134,8 +145,29 @@ export class VisionEngine {
     this._fpsFrames = 0;
     this._fpsLastMark = performance.now();
 
-    // Callback fired when an automated vision event occurs
     this.onVisionEvent = options.onVisionEvent || (() => {});
+  }
+
+  getActiveGestureZones() {
+    const mode = this.config.coverageMode;
+    if (mode === 'left_half') {
+      return GESTURE_ZONES.filter((z) => z.id === 'left_score' || z.id === 'undo');
+    }
+    if (mode === 'right_half') {
+      return GESTURE_ZONES.filter((z) => z.id === 'right_score' || z.id === 'undo');
+    }
+    return GESTURE_ZONES;
+  }
+
+  setCoverageMode(mode, resetQuad = true) {
+    const valid = VALID_COVERAGE_MODES.includes(mode) ? mode : 'full';
+    this.config.coverageMode = valid;
+    if (resetQuad) {
+      this.courtQuad = getDefaultQuadForCoverage(valid);
+      this.config.netOffset = 0;
+    }
+    this.resetTrackingState();
+    this.resetBackgroundModel();
   }
 
   updateConfig(partial) {
@@ -143,7 +175,7 @@ export class VisionEngine {
   }
 
   resetCourtQuad() {
-    this.courtQuad = cloneQuad(DEFAULT_COURT_QUAD);
+    this.courtQuad = getDefaultQuadForCoverage(this.config.coverageMode);
     this.config.netOffset = 0;
   }
 
@@ -169,9 +201,6 @@ export class VisionEngine {
     this.hasPrevFrame = false;
   }
 
-  /**
-   * Eyedropper color sampling at normalized coordinates (nx, ny) from the latest processed frame.
-   */
   sampleColorAt(nx, ny) {
     const px = Math.max(2, Math.min(this.procWidth - 3, Math.round(nx * this.procWidth)));
     const py = Math.max(2, Math.min(this.procHeight - 3, Math.round(ny * this.procHeight)));
@@ -205,15 +234,66 @@ export class VisionEngine {
   }
 
   /**
-   * Main per-frame processing entry point.
-   * @param {HTMLVideoElement | HTMLCanvasElement} source
-   * @param {number} nowMs performance.now()
+   * Capture a compact annotated JPEG thumbnail at the exact moment of an OUT or Double-Bounce call.
    */
+  captureBounceSnapshot(impactPoint, badgeText, isIn) {
+    try {
+      const ctx = this.snapCtx;
+      const w = this.snapCanvas.width;
+      const h = this.snapCanvas.height;
+
+      ctx.drawImage(this.procCanvas, 0, 0, w, h);
+
+      // Draw court quad outline
+      const q = this.courtQuad;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(q.tl.x * w, q.tl.y * h);
+      ctx.lineTo(q.tr.x * w, q.tr.y * h);
+      ctx.lineTo(q.br.x * w, q.br.y * h);
+      ctx.lineTo(q.bl.x * w, q.bl.y * h);
+      ctx.closePath();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(200, 241, 53, 0.85)';
+      ctx.stroke();
+
+      // Impact crosshair
+      const mx = impactPoint.x * w;
+      const my = impactPoint.y * h;
+      const color = isIn ? '#22c55e' : '#ef4444';
+
+      ctx.beginPath();
+      ctx.arc(mx, my, 10, 0, Math.PI * 2);
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(mx, my, 3, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+
+      // Corner tag
+      ctx.fillStyle = isIn ? 'rgba(22, 163, 74, 0.92)' : 'rgba(220, 38, 38, 0.92)';
+      this._roundRect(ctx, 6, 6, Math.min(w - 12, badgeText.length * 10 + 18), 20, 5);
+      ctx.fill();
+      ctx.font = '700 10px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, 12, 16);
+      ctx.restore();
+
+      return this.snapCanvas.toDataURL('image/jpeg', 0.72);
+    } catch {
+      return null;
+    }
+  }
+
   processFrame(source, nowMs = performance.now()) {
     const w = this.procWidth;
     const h = this.procHeight;
 
-    // Guard against unready video frames
     if (source instanceof HTMLVideoElement) {
       if (source.readyState < 2 || source.videoWidth === 0) return;
     }
@@ -221,7 +301,6 @@ export class VisionEngine {
     const dt = this.lastFrameTime > 0 ? Math.min(0.12, (nowMs - this.lastFrameTime) / 1000) : 1 / 30;
     this.lastFrameTime = nowMs;
 
-    // Update FPS meter
     this._fpsFrames += 1;
     if (nowMs - this._fpsLastMark >= 500) {
       this.stats.fps = Math.round((this._fpsFrames * 1000) / (nowMs - this._fpsLastMark));
@@ -229,12 +308,10 @@ export class VisionEngine {
       this._fpsLastMark = nowMs;
     }
 
-    // Draw source downscaled to processing buffer
     this.procCtx.drawImage(source, 0, 0, w, h);
     const frame = this.procCtx.getImageData(0, 0, w, h);
     const data = frame.data;
 
-    // 1. Ball tracking (HSV + Motion Mask)
     if (this.config.ballTrackingEnabled) {
       this._processBallTracking(data, w, h, nowMs / 1000, dt);
     } else {
@@ -243,7 +320,6 @@ export class VisionEngine {
       this.trail = [];
     }
 
-    // 2. Gesture ROI recognition (Adaptive Background Subtraction)
     if (this.config.gestureEnabled) {
       this._processGestureZones(data, w, h, nowMs / 1000, dt);
     } else {
@@ -254,18 +330,16 @@ export class VisionEngine {
       }
     }
 
-    // Prune expired bounce visual markers (keep for 2.6s)
     const nowSec = nowMs / 1000;
     this.bounceMarkers = this.bounceMarkers.filter((m) => nowSec - m.t < 2.6);
   }
 
-  _processBallTracking(data, w, h, nowSec, dt) {
-    const { hueCenter, hueTolerance, minSat, minVal, motionThreshold, showMask } = this.config;
+  _processBallTracking(data, w, h, nowSec, _dt) {
+    const { hueCenter, hueTolerance, minSat, minVal, motionThreshold, showMask, coverageMode } = this.config;
     const prevLuma = this.prevLuma;
     const hasPrev = this.hasPrevFrame;
     const maskData = showMask ? this.maskImageData.data : null;
 
-    // Coarse 16x9 spatial hash grid for fast single-pass blob clustering
     const gridCols = 20;
     const gridRows = 12;
     const cellCount = gridCols * gridRows;
@@ -285,14 +359,12 @@ export class VisionEngine {
         const g = data[p + 1];
         const b = data[p + 2];
 
-        // Fast integer luma
         const luma = (r * 77 + g * 150 + b * 29) >> 8;
         const diff = hasPrev ? Math.abs(luma - prevLuma[idx]) : 0;
         prevLuma[idx] = luma;
 
         let matched = false;
         if (hasPrev && diff >= motionThreshold) {
-          // Fast HSV check (only compute full HSV on moving pixels!)
           const max = r > g ? (r > b ? r : b) : g > b ? g : b;
           const v = max / 255;
           if (v >= minVal) {
@@ -348,7 +420,6 @@ export class VisionEngine {
       this.maskCtx.putImageData(this.maskImageData, 0, 0);
     }
 
-    // Find strongest 3x3 neighborhood cluster
     let bestScore = 0;
     let bestCx = 0;
     let bestCy = 0;
@@ -375,16 +446,14 @@ export class VisionEngine {
           }
         }
 
-        // Ignore huge moving yellow blobs (like a yellow jersey) and tiny speckles
-        if (mass >= 6 && mass <= 420) {
+        if (mass >= 6 && mass <= 460) {
           const cx = sx / mass / w;
           const cy = sy / mass / h;
 
-          // Continuity bonus if close to previous ball position
           let continuityBonus = 1;
           if (this.lastBall && nowSec - this.lastBall.t < 0.25) {
             const dist = Math.hypot(cx - this.lastBall.x, cy - this.lastBall.y);
-            if (dist < 0.16) continuityBonus = 1.6;
+            if (dist < 0.18) continuityBonus = 1.6;
           }
           const score = mass * continuityBonus;
           if (score > bestScore) {
@@ -409,7 +478,6 @@ export class VisionEngine {
         vy = (bestCy - this.lastBall.y) / bdt;
       }
 
-      // Smooth velocity slightly to suppress 1-frame jitter
       const smoothVy = this.lastBall ? this.prevVy * 0.32 + vy * 0.68 : vy;
       const sample = {
         x: bestCx,
@@ -420,13 +488,11 @@ export class VisionEngine {
         t: nowSec,
       };
 
-      // Track which side the ball originated from when crossing the net
-      const currSide = getPointCourtSide(sample, this.courtQuad, this.config.netOffset);
+      const currSide = getPointCourtSide(sample, this.courtQuad, this.config.netOffset, coverageMode);
       if (this.lastBall) {
-        const prevSide = getPointCourtSide(this.lastBall, this.courtQuad, this.config.netOffset);
+        const prevSide = getPointCourtSide(this.lastBall, this.courtQuad, this.config.netOffset, coverageMode);
         if (prevSide !== currSide) {
           this.ballOriginSide = prevSide;
-          // Crossing net resets same-side double-bounce streak
           this.lastBounce = null;
         }
       } else if (!this.ballOriginSide) {
@@ -456,7 +522,6 @@ export class VisionEngine {
     if (this.trail.length < 3) return;
     if (nowSec - this.lastBounceTime < 0.16) return;
 
-    // Look for a clear downward motion followed by upward rebound (local maximum in y)
     const p1 = this.trail[this.trail.length - 2];
     const p2 = this.trail[this.trail.length - 1];
 
@@ -466,11 +531,16 @@ export class VisionEngine {
 
     if (!wasFalling || (!nowRising && !sharpDecel)) return;
 
-    // Bounce point is the lowest y around impact (p2 or curr)
     const impact = p2.y >= curr.y ? p2 : curr;
     this.lastBounceTime = nowSec;
 
-    const result = classifyBounce(impact, this.courtQuad, this.config.netOffset, 0.28);
+    const result = classifyBounce(
+      impact,
+      this.courtQuad,
+      this.config.netOffset,
+      0.28,
+      this.config.coverageMode
+    );
     if (result.ignored) return;
 
     this.bounceMarkers.push({
@@ -485,28 +555,28 @@ export class VisionEngine {
     const inCooldown = nowSec - this.lastBallEventTime < this.config.ballEventCooldownSec;
 
     if (result.isOut) {
-      // Ball bounced OUT on result.side -> the hitter (origin side or opposite side) faulted!
-      // Therefore result.side wins the rally!
       this.lastBounce = null;
       if (!inCooldown) {
         this.lastBallEventTime = nowSec;
         const winnerSide = result.side;
         const hitterLabel = winnerSide === 'left' ? '右方擊球出界' : '左方擊球出界';
+        const snapshotDataUrl = this.captureBounceSnapshot(impact, `OUT · ${hitterLabel}`, false);
         this.stats.lastEventText = `OUT · ${hitterLabel}`;
         this.onVisionEvent({
           kind: 'ball_out',
           action: winnerSide === 'left' ? 'left_score' : 'right_score',
           winnerSide,
           bounceSide: result.side,
+          coverageMode: this.config.coverageMode,
           reason: hitterLabel,
           detail: `落點出界（OUT），判定${winnerSide === 'left' ? '左方' : '右方'}贏得此球`,
           point: { x: impact.x, y: impact.y },
+          snapshotDataUrl,
         });
       }
       return;
     }
 
-    // Bounce is IN
     if (
       this.lastBounce &&
       this.lastBounce.isIn &&
@@ -514,35 +584,34 @@ export class VisionEngine {
       nowSec - this.lastBounce.t >= 0.16 &&
       nowSec - this.lastBounce.t <= this.config.doubleBounceWindowSec
     ) {
-      // Second consecutive IN bounce on the SAME court side -> Double Bounce dead ball!
-      // That side failed to return -> opposite side wins the rally!
       this.lastBounce = null;
       if (!inCooldown) {
         this.lastBallEventTime = nowSec;
         const winnerSide = result.side === 'left' ? 'right' : 'left';
         const reason = `${result.side === 'left' ? '左區' : '右區'}兩跳死球`;
+        const snapshotDataUrl = this.captureBounceSnapshot(impact, `兩跳 · ${reason}`, true);
         this.stats.lastEventText = `兩跳 · ${reason}`;
         this.onVisionEvent({
           kind: 'double_bounce',
           action: winnerSide === 'left' ? 'left_score' : 'right_score',
           winnerSide,
           bounceSide: result.side,
+          coverageMode: this.config.coverageMode,
           reason,
           detail: `${reason}，判定${winnerSide === 'left' ? '左方' : '右方'}贏得此球`,
           point: { x: impact.x, y: impact.y },
+          snapshotDataUrl,
         });
       }
-    } else {
-      if (!inCooldown) {
-        this.lastBounce = {
-          x: impact.x,
-          y: impact.y,
-          side: result.side,
-          isIn: true,
-          t: nowSec,
-        };
-        this.stats.lastEventText = `IN · ${result.side === 'left' ? '左區' : '右區'}第一跳`;
-      }
+    } else if (!inCooldown) {
+      this.lastBounce = {
+        x: impact.x,
+        y: impact.y,
+        side: result.side,
+        isIn: true,
+        t: nowSec,
+      };
+      this.stats.lastEventText = `IN · ${result.side === 'left' ? '左區' : '右區'}第一跳`;
     }
   }
 
@@ -552,7 +621,6 @@ export class VisionEngine {
     const bgG = this.bgG;
     const bgB = this.bgB;
 
-    // Initialize adaptive background model on first frame
     if (!this.bgInitialized) {
       for (let i = 0, p = 0; i < w * h; i++, p += 4) {
         bgR[i] = data[p];
@@ -575,8 +643,19 @@ export class VisionEngine {
     }
 
     const inCooldown = nowSec < this.gestureCooldownUntil;
+    const activeZones = this.getActiveGestureZones();
+    const activeIds = new Set(activeZones.map((z) => z.id));
 
-    for (const zone of GESTURE_ZONES) {
+    for (const z of GESTURE_ZONES) {
+      if (!activeIds.has(z.id)) {
+        const st = this.gestureStates[z.id];
+        st.active = false;
+        st.holdElapsed = 0;
+        st.progress = 0;
+      }
+    }
+
+    for (const zone of activeZones) {
       const st = this.gestureStates[zone.id];
       const x0 = Math.max(0, Math.floor(zone.rect.x * w));
       const y0 = Math.max(0, Math.floor(zone.rect.y * h));
@@ -606,7 +685,6 @@ export class VisionEngine {
       st.ratio = ratio;
       const isForeground = ratio >= gestureSensitivity;
 
-      // Adapt background ONLY when zone is idle so a held hand does not fade into background!
       if (!isForeground) {
         const alpha = 0.025;
         for (let y = y0; y < y1; y += 2) {
@@ -635,7 +713,6 @@ export class VisionEngine {
 
         if (st.holdElapsed >= gestureHoldSec) {
           this.gestureCooldownUntil = nowSec + gestureCooldownSec;
-          // Reset all zone timers
           for (const z of GESTURE_ZONES) {
             this.gestureStates[z.id].active = false;
             this.gestureStates[z.id].holdElapsed = 0;
@@ -647,6 +724,7 @@ export class VisionEngine {
             kind: 'gesture',
             action: zone.id,
             winnerSide: zone.id === 'left_score' ? 'left' : zone.id === 'right_score' ? 'right' : null,
+            coverageMode: this.config.coverageMode,
             reason: zone.label,
             detail:
               zone.id === 'undo'
@@ -657,7 +735,6 @@ export class VisionEngine {
         }
       } else {
         st.active = false;
-        // Fast decay when hand drops
         st.holdElapsed = Math.max(0, st.holdElapsed - dt * 2.6);
         st.progress = Math.min(1, st.holdElapsed / Math.max(0.2, gestureHoldSec));
       }
@@ -668,10 +745,6 @@ export class VisionEngine {
     return Math.max(0, this.gestureCooldownUntil - nowSec);
   }
 
-  /**
-   * Render all vision overlays (court quad, net line, kitchen lines, ball trail, bounce markers,
-   * gesture ROI progress zones, and optional HSV/motion debug mask) onto the display overlay canvas.
-   */
   renderOverlay(ctx, width, height, options = {}) {
     const {
       leftTeamName = '藍隊',
@@ -684,9 +757,9 @@ export class VisionEngine {
     } = options;
 
     const nowSec = performance.now() / 1000;
+    const coverageMode = this.config.coverageMode;
     ctx.clearRect(0, 0, width, height);
 
-    // Optional HSV/Motion debug mask
     if (this.config.showMask && this.config.ballTrackingEnabled) {
       ctx.save();
       ctx.globalAlpha = 0.72;
@@ -694,7 +767,7 @@ export class VisionEngine {
       ctx.restore();
     }
 
-    // 1. Court 4-Corner Calibration Quad + Kitchen + Net Midline
+    // 1. Court 4-Corner Calibration Quad + Kitchen + Net Line
     const q = this.courtQuad;
     const pts = {
       tl: { x: q.tl.x * width, y: q.tl.y * height },
@@ -710,29 +783,35 @@ export class VisionEngine {
     ctx.lineTo(pts.br.x, pts.br.y);
     ctx.lineTo(pts.bl.x, pts.bl.y);
     ctx.closePath();
-    ctx.fillStyle = 'rgba(200, 241, 53, 0.06)';
+    ctx.fillStyle =
+      coverageMode === 'left_half'
+        ? 'rgba(59, 158, 255, 0.08)'
+        : coverageMode === 'right_half'
+          ? 'rgba(255, 122, 47, 0.08)'
+          : 'rgba(200, 241, 53, 0.06)';
     ctx.fill();
     ctx.lineWidth = 2.2;
     ctx.strokeStyle = calibrationLocked ? 'rgba(200, 241, 53, 0.55)' : 'rgba(200, 241, 53, 0.92)';
     ctx.stroke();
 
-    // Kitchen lines (subtle dashed guide)
-    const kitchens = getKitchenLines(q, this.config.netOffset);
+    // Kitchen lines
+    const kitchens = getKitchenLines(q, this.config.netOffset, coverageMode);
     ctx.setLineDash([5, 6]);
-    ctx.lineWidth = 1.25;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
     for (const kLine of [kitchens.left, kitchens.right]) {
+      if (!kLine) continue;
       ctx.beginPath();
       ctx.moveTo(kLine.top.x * width, kLine.top.y * height);
       ctx.lineTo(kLine.bottom.x * width, kLine.bottom.y * height);
       ctx.stroke();
     }
 
-    // Center Net Midline
-    const net = getNetMidline(q, this.config.netOffset);
+    // Net line (center in full mode, right edge in left_half, left edge in right_half)
+    const net = getNetMidline(q, this.config.netOffset, coverageMode);
     ctx.setLineDash([8, 6]);
-    ctx.lineWidth = 2.2;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = coverageMode === 'full' ? 2.2 : 3.2;
+    ctx.strokeStyle = coverageMode === 'full' ? 'rgba(255, 255, 255, 0.85)' : '#ffffff';
     ctx.beginPath();
     ctx.moveTo(net.top.x * width, net.top.y * height);
     ctx.lineTo(net.bottom.x * width, net.bottom.y * height);
@@ -740,18 +819,35 @@ export class VisionEngine {
     ctx.setLineDash([]);
 
     // Court side labels
-    const leftCenterX = ((pts.tl.x + pts.bl.x) * 0.5 + (net.top.x * width + net.bottom.x * width) * 0.5) * 0.5;
-    const rightCenterX = ((pts.tr.x + pts.br.x) * 0.5 + (net.top.x * width + net.bottom.x * width) * 0.5) * 0.5;
     const labelY = Math.min(height - 14, Math.max(pts.bl.y, pts.br.y) - 12);
-
-    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
+    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillStyle = leftColor;
-    ctx.fillText(`◀ ${leftTeamName}`, leftCenterX, labelY);
-    ctx.fillStyle = rightColor;
-    ctx.fillText(`${rightTeamName} ▶`, rightCenterX, labelY);
 
-    // Draggable Corner Handles (TL, TR, BR, BL)
+    if (coverageMode === 'full') {
+      const leftCenterX =
+        ((pts.tl.x + pts.bl.x) * 0.5 + (net.top.x * width + net.bottom.x * width) * 0.5) * 0.5;
+      const rightCenterX =
+        ((pts.tr.x + pts.br.x) * 0.5 + (net.top.x * width + net.bottom.x * width) * 0.5) * 0.5;
+      ctx.fillStyle = leftColor;
+      ctx.fillText(`◀ ${leftTeamName}`, leftCenterX, labelY);
+      ctx.fillStyle = rightColor;
+      ctx.fillText(`${rightTeamName} ▶`, rightCenterX, labelY);
+    } else if (coverageMode === 'left_half') {
+      const midX = (pts.tl.x + pts.tr.x + pts.bl.x + pts.br.x) * 0.25;
+      ctx.fillStyle = leftColor;
+      ctx.fillText(`🎯 左半場專責 · ${leftTeamName}（右側白虛線對準球網）`, midX, labelY);
+      // Net tag on right edge
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('球網 NET', (net.top.x + net.bottom.x) * 0.5 * width - 30, (net.top.y + net.bottom.y) * 0.5 * height);
+    } else if (coverageMode === 'right_half') {
+      const midX = (pts.tl.x + pts.tr.x + pts.bl.x + pts.br.x) * 0.25;
+      ctx.fillStyle = rightColor;
+      ctx.fillText(`🎯 右半場專責 · ${rightTeamName}（左側白虛線對準球網）`, midX, labelY);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('球網 NET', (net.top.x + net.bottom.x) * 0.5 * width + 32, (net.top.y + net.bottom.y) * 0.5 * height);
+    }
+
+    // Draggable Corner Handles
     if (!calibrationLocked) {
       const handleDefs = [
         { key: 'tl', label: 'TL', pt: pts.tl },
@@ -779,7 +875,7 @@ export class VisionEngine {
     }
     ctx.restore();
 
-    // 2. Ball Trajectory Trail & Live Lock Ring
+    // 2. Ball Trajectory Trail
     if (this.config.ballTrackingEnabled && this.trail.length > 0) {
       ctx.save();
       for (let i = 1; i < this.trail.length; i++) {
@@ -821,7 +917,6 @@ export class VisionEngine {
       const col = m.isIn ? `rgba(34, 197, 94, ${alpha.toFixed(2)})` : `rgba(239, 68, 68, ${alpha.toFixed(2)})`;
 
       ctx.save();
-      // Expanding impact ring
       const ringR = 10 + Math.min(26, age * 45);
       ctx.beginPath();
       ctx.arc(mx, my, ringR, 0, Math.PI * 2);
@@ -829,7 +924,6 @@ export class VisionEngine {
       ctx.strokeStyle = col;
       ctx.stroke();
 
-      // Tag pill
       ctx.font = '700 11px -apple-system, BlinkMacSystemFont, sans-serif';
       const txt = m.label;
       const tw = ctx.measureText(txt).width + 14;
@@ -845,12 +939,12 @@ export class VisionEngine {
       ctx.restore();
     }
 
-    // 4. Raised-Hand Gesture ROI Zones
+    // 4. Raised-Hand Gesture ROI Zones (filtered by coverageMode)
     if (this.config.gestureEnabled) {
       const cooldownRem = this.getGestureCooldownRemaining(nowSec);
       const inCooldown = cooldownRem > 0;
 
-      for (const zone of GESTURE_ZONES) {
+      for (const zone of this.getActiveGestureZones()) {
         const st = this.gestureStates[zone.id];
         const zx = zone.rect.x * width;
         const zy = zone.rect.y * height;
@@ -885,14 +979,12 @@ export class VisionEngine {
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Zone label
         ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillStyle = inCooldown ? 'rgba(203, 213, 225, 0.7)' : '#f8fafc';
         ctx.fillText(title, zx + zw / 2, zy + 7);
 
-        // Hold progress bar or cooldown indicator
         const barX = zx + 8;
         const barW = zw - 16;
         const barH = 7;
@@ -921,7 +1013,6 @@ export class VisionEngine {
       }
     }
 
-    // 5. Eyedropper mode banner inside canvas
     if (eyedropperMode) {
       ctx.save();
       ctx.fillStyle = 'rgba(200, 241, 53, 0.92)';

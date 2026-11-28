@@ -1,10 +1,10 @@
 /**
  * PickleVision Virtual Court Simulator
- * Renders a realistic broadcast-angle pickleball court, animated optic yellow-green ball physics,
- * and animated raised-hand player gestures onto a Canvas that feeds directly into VisionEngine.
+ * Renders a realistic broadcast-angle pickleball court (Full Court, Left Half-Court, or Right Half-Court),
+ * animated optic yellow-green ball physics, and raised-hand gestures feeding directly into VisionEngine.
  */
 
-import { DEFAULT_COURT_QUAD } from './geometry.js';
+import { getDefaultQuadForCoverage } from './geometry.js';
 import { GESTURE_ZONES } from './vision-engine.js';
 
 export class CourtSimulator {
@@ -16,6 +16,7 @@ export class CourtSimulator {
     this.width = width;
     this.height = height;
 
+    this.coverageMode = 'full'; // 'full' | 'left_half' | 'right_half'
     this.activeBall = null;
     this.activeGesture = null;
     this.autoDemo = false;
@@ -24,23 +25,68 @@ export class CourtSimulator {
     this.lastTime = 0;
   }
 
-  /**
-   * Trigger a realistic ball trajectory scenario.
-   * Types:
-   * - 'double_bounce_right': Left hits IN to right court -> bounces twice on right court (Left wins)
-   * - 'double_bounce_left':  Right hits IN to left court -> bounces twice on left court (Right wins)
-   * - 'out_right':           Left hits long OUT past right baseline (Right wins)
-   * - 'out_left':            Right hits long OUT past left baseline (Left wins)
-   */
+  setCoverageMode(mode) {
+    this.coverageMode = mode === 'left_half' || mode === 'right_half' ? mode : 'full';
+    this.activeBall = null;
+    this.activeGesture = null;
+  }
+
   triggerBallScenario(type) {
     this.activeGesture = null;
-    const q = DEFAULT_COURT_QUAD;
-    const courtMidY = (q.tl.y + q.bl.y) * 0.52;
+    const mode = this.coverageMode;
 
+    if (mode === 'left_half') {
+      // Zoomed-in Left Half-Court: Net is on right edge (~0.90), Left baseline is at (~0.10)
+      if (type === 'double_bounce_left' || type === 'double_bounce_right') {
+        this.activeBall = {
+          elapsed: 0,
+          segments: [
+            { x0: 0.96, y0: 0.54, x1: 0.44, y1: 0.58, peakLift: 0.24, duration: 0.64 },
+            { x0: 0.44, y0: 0.58, x1: 0.25, y1: 0.65, peakLift: 0.14, duration: 0.5 },
+            { x0: 0.25, y0: 0.65, x1: 0.14, y1: 0.69, peakLift: 0.08, duration: 0.36 },
+          ],
+        };
+      } else {
+        // Long shot landing OUT past left baseline (x=0.04)
+        this.activeBall = {
+          elapsed: 0,
+          segments: [
+            { x0: 0.94, y0: 0.54, x1: 0.035, y1: 0.56, peakLift: 0.23, duration: 0.64 },
+            { x0: 0.035, y0: 0.56, x1: 0.005, y1: 0.60, peakLift: 0.11, duration: 0.34 },
+          ],
+        };
+      }
+      return;
+    }
+
+    if (mode === 'right_half') {
+      // Zoomed-in Right Half-Court: Net is on left edge (~0.10), Right baseline is at (~0.90)
+      if (type === 'double_bounce_right' || type === 'double_bounce_left') {
+        this.activeBall = {
+          elapsed: 0,
+          segments: [
+            { x0: 0.04, y0: 0.54, x1: 0.56, y1: 0.58, peakLift: 0.24, duration: 0.64 },
+            { x0: 0.56, y0: 0.58, x1: 0.75, y1: 0.65, peakLift: 0.14, duration: 0.5 },
+            { x0: 0.75, y0: 0.65, x1: 0.86, y1: 0.69, peakLift: 0.08, duration: 0.36 },
+          ],
+        };
+      } else {
+        // Long shot landing OUT past right baseline (x=0.965)
+        this.activeBall = {
+          elapsed: 0,
+          segments: [
+            { x0: 0.06, y0: 0.54, x1: 0.965, y1: 0.56, peakLift: 0.23, duration: 0.64 },
+            { x0: 0.965, y0: 0.56, x1: 0.995, y1: 0.60, peakLift: 0.11, duration: 0.34 },
+          ],
+        };
+      }
+      return;
+    }
+
+    // Full-court scenarios
     if (type === 'double_bounce_right') {
       this.activeBall = {
         elapsed: 0,
-        // Piecewise parabolic segments: [launch -> bounce1 -> bounce2 -> roll-out]
         segments: [
           { x0: 0.24, y0: 0.56, x1: 0.67, y1: 0.60, peakLift: 0.24, duration: 0.68 },
           { x0: 0.67, y0: 0.60, x1: 0.80, y1: 0.66, peakLift: 0.14, duration: 0.52 },
@@ -60,7 +106,7 @@ export class CourtSimulator {
       this.activeBall = {
         elapsed: 0,
         segments: [
-          { x0: 0.24, y0: courtMidY, x1: 0.965, y1: 0.56, peakLift: 0.22, duration: 0.66 },
+          { x0: 0.24, y0: 0.59, x1: 0.965, y1: 0.56, peakLift: 0.22, duration: 0.66 },
           { x0: 0.965, y0: 0.56, x1: 0.995, y1: 0.60, peakLift: 0.11, duration: 0.35 },
         ],
       };
@@ -68,16 +114,13 @@ export class CourtSimulator {
       this.activeBall = {
         elapsed: 0,
         segments: [
-          { x0: 0.76, y0: courtMidY, x1: 0.035, y1: 0.56, peakLift: 0.22, duration: 0.66 },
+          { x0: 0.76, y0: 0.59, x1: 0.035, y1: 0.56, peakLift: 0.22, duration: 0.66 },
           { x0: 0.035, y0: 0.56, x1: 0.005, y1: 0.60, peakLift: 0.11, duration: 0.35 },
         ],
       };
     }
   }
 
-  /**
-   * Trigger a raised hand inside one of the 3 gesture ROI zones ('left_score', 'right_score', 'undo').
-   */
   triggerGestureScenario(zoneId, holdSec = 1.45) {
     this.activeBall = null;
     this.activeGesture = {
@@ -98,13 +141,26 @@ export class CourtSimulator {
     this.lastTime = nowMs;
 
     if (this.autoDemo && !this.activeBall && !this.activeGesture && nowSec >= this.nextAutoAt) {
-      const sequence = [
-        () => this.triggerBallScenario('double_bounce_right'),
-        () => this.triggerBallScenario('out_left'),
-        () => this.triggerBallScenario('double_bounce_left'),
-        () => this.triggerBallScenario('out_right'),
-        () => this.triggerGestureScenario('left_score', 1.45),
-      ];
+      const sequence =
+        this.coverageMode === 'left_half'
+          ? [
+              () => this.triggerBallScenario('double_bounce_left'),
+              () => this.triggerBallScenario('out_left'),
+              () => this.triggerGestureScenario('left_score', 1.45),
+            ]
+          : this.coverageMode === 'right_half'
+            ? [
+                () => this.triggerBallScenario('double_bounce_right'),
+                () => this.triggerBallScenario('out_right'),
+                () => this.triggerGestureScenario('right_score', 1.45),
+              ]
+            : [
+                () => this.triggerBallScenario('double_bounce_right'),
+                () => this.triggerBallScenario('out_left'),
+                () => this.triggerBallScenario('double_bounce_left'),
+                () => this.triggerBallScenario('out_right'),
+                () => this.triggerGestureScenario('left_score', 1.45),
+              ];
       sequence[this.autoStep % sequence.length]();
       this.autoStep += 1;
       this.nextAutoAt = nowSec + 4.4;
@@ -127,9 +183,9 @@ export class CourtSimulator {
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
-    const q = DEFAULT_COURT_QUAD;
+    const mode = this.coverageMode;
+    const q = getDefaultQuadForCoverage(mode);
 
-    // Stadium dark concrete outer surround
     const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
     bgGrad.addColorStop(0, '#132030');
     bgGrad.addColorStop(0.32, '#1a2c40');
@@ -137,22 +193,22 @@ export class CourtSimulator {
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle stadium wall horizon
     ctx.fillStyle = '#0e1824';
-    ctx.fillRect(0, 0, w, h * 0.27);
+    ctx.fillRect(0, 0, w, h * 0.26);
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(0, h * 0.27);
-    ctx.lineTo(w, h * 0.27);
+    ctx.moveTo(0, h * 0.26);
+    ctx.lineTo(w, h * 0.26);
     ctx.stroke();
 
-    // Official US Open style blue court playing surface inside quad
     const tl = { x: q.tl.x * w, y: q.tl.y * h };
     const tr = { x: q.tr.x * w, y: q.tr.y * h };
     const br = { x: q.br.x * w, y: q.br.y * h };
     const bl = { x: q.bl.x * w, y: q.bl.y * h };
+    const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
 
+    // Playing surface
     ctx.beginPath();
     ctx.moveTo(tl.x, tl.y);
     ctx.lineTo(tr.x, tr.y);
@@ -162,24 +218,86 @@ export class CourtSimulator {
     ctx.fillStyle = '#256099';
     ctx.fill();
 
-    // Non-Volley Zone (Kitchen) slightly deeper teal-blue
-    const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-    const kLTop = lerp(tl, tr, 0.34);
-    const kRTop = lerp(tl, tr, 0.66);
-    const kRBot = lerp(bl, br, 0.66);
-    const kLBot = lerp(bl, br, 0.34);
+    // Non-Volley Zone (Kitchen)
+    if (mode === 'full') {
+      const kLTop = lerp(tl, tr, 0.34);
+      const kRTop = lerp(tl, tr, 0.66);
+      const kRBot = lerp(bl, br, 0.66);
+      const kLBot = lerp(bl, br, 0.34);
 
-    ctx.beginPath();
-    ctx.moveTo(kLTop.x, kLTop.y);
-    ctx.lineTo(kRTop.x, kRTop.y);
-    ctx.lineTo(kRBot.x, kRBot.y);
-    ctx.lineTo(kLBot.x, kLBot.y);
-    ctx.closePath();
-    ctx.fillStyle = '#1d4d7c';
-    ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(kLTop.x, kLTop.y);
+      ctx.lineTo(kRTop.x, kRTop.y);
+      ctx.lineTo(kRBot.x, kRBot.y);
+      ctx.lineTo(kLBot.x, kLBot.y);
+      ctx.closePath();
+      ctx.fillStyle = '#1d4d7c';
+      ctx.fill();
 
-    // Crisp white court lines
-    ctx.strokeStyle = 'rgba(241, 245, 249, 0.9)';
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(kLTop.x, kLTop.y);
+      ctx.lineTo(kLBot.x, kLBot.y);
+      ctx.moveTo(kRTop.x, kRTop.y);
+      ctx.lineTo(kRBot.x, kRBot.y);
+      const midL = lerp(tl, bl, 0.5);
+      const midKL = lerp(kLTop, kLBot, 0.5);
+      const midKR = lerp(kRTop, kRBot, 0.5);
+      const midR = lerp(tr, br, 0.5);
+      ctx.moveTo(midL.x, midL.y);
+      ctx.lineTo(midKL.x, midKL.y);
+      ctx.moveTo(midKR.x, midKR.y);
+      ctx.lineTo(midR.x, midR.y);
+      ctx.stroke();
+    } else if (mode === 'left_half') {
+      const kTop = lerp(tl, tr, 1 - 7 / 22);
+      const kBot = lerp(bl, br, 1 - 7 / 22);
+      ctx.beginPath();
+      ctx.moveTo(kTop.x, kTop.y);
+      ctx.lineTo(tr.x, tr.y);
+      ctx.lineTo(br.x, br.y);
+      ctx.lineTo(kBot.x, kBot.y);
+      ctx.closePath();
+      ctx.fillStyle = '#1d4d7c';
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(kTop.x, kTop.y);
+      ctx.lineTo(kBot.x, kBot.y);
+      const midBase = lerp(tl, bl, 0.5);
+      const midK = lerp(kTop, kBot, 0.5);
+      ctx.moveTo(midBase.x, midBase.y);
+      ctx.lineTo(midK.x, midK.y);
+      ctx.stroke();
+    } else if (mode === 'right_half') {
+      const kTop = lerp(tl, tr, 7 / 22);
+      const kBot = lerp(bl, br, 7 / 22);
+      ctx.beginPath();
+      ctx.moveTo(tl.x, tl.y);
+      ctx.lineTo(kTop.x, kTop.y);
+      ctx.lineTo(kBot.x, kBot.y);
+      ctx.lineTo(bl.x, bl.y);
+      ctx.closePath();
+      ctx.fillStyle = '#1d4d7c';
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(kTop.x, kTop.y);
+      ctx.lineTo(kBot.x, kBot.y);
+      const midBase = lerp(tr, br, 0.5);
+      const midK = lerp(kTop, kBot, 0.5);
+      ctx.moveTo(midK.x, midK.y);
+      ctx.lineTo(midBase.x, midBase.y);
+      ctx.stroke();
+    }
+
+    // Perimeter lines
+    ctx.strokeStyle = 'rgba(241, 245, 249, 0.92)';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     ctx.moveTo(tl.x, tl.y);
@@ -189,38 +307,17 @@ export class CourtSimulator {
     ctx.closePath();
     ctx.stroke();
 
-    // Kitchen lines
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(kLTop.x, kLTop.y);
-    ctx.lineTo(kLBot.x, kLBot.y);
-    ctx.moveTo(kRTop.x, kRTop.y);
-    ctx.lineTo(kRBot.x, kRBot.y);
-    ctx.stroke();
-
-    // Centerline dividing even/odd service boxes
-    const midL = lerp(tl, bl, 0.5);
-    const midKL = lerp(kLTop, kLBot, 0.5);
-    const midKR = lerp(kRTop, kRBot, 0.5);
-    const midR = lerp(tr, br, 0.5);
-    ctx.beginPath();
-    ctx.moveTo(midL.x, midL.y);
-    ctx.lineTo(midKL.x, midKL.y);
-    ctx.moveTo(midKR.x, midKR.y);
-    ctx.lineTo(midR.x, midR.y);
-    ctx.stroke();
-
-    // Net band in center
-    const netTop = lerp(tl, tr, 0.5);
-    const netBot = lerp(bl, br, 0.5);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-    ctx.lineWidth = 3;
+    // Net band
+    const netTop = mode === 'left_half' ? tr : mode === 'right_half' ? tl : lerp(tl, tr, 0.5);
+    const netBot = mode === 'left_half' ? br : mode === 'right_half' ? bl : lerp(bl, br, 0.5);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+    ctx.lineWidth = 3.2;
     ctx.beginPath();
     ctx.moveTo(netTop.x, netTop.y - 16);
     ctx.lineTo(netBot.x, netBot.y - 12);
     ctx.stroke();
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
     ctx.beginPath();
     ctx.moveTo(netTop.x, netTop.y - 16);
     ctx.lineTo(netBot.x, netBot.y - 12);
@@ -253,13 +350,11 @@ export class CourtSimulator {
 
     const groundX = seg.x0 + (seg.x1 - seg.x0) * localT;
     const groundY = seg.y0 + (seg.y1 - seg.y0) * localT;
-    // Smooth parabolic arc height: 4 * t * (1 - t) peaks at 1.0 when t=0.5
     const arcLift = 4 * localT * (1 - localT) * seg.peakLift;
     const ballX = groundX * this.width;
     const ballY = (groundY - arcLift) * this.height;
 
     const ctx = this.ctx;
-    // Ground shadow
     const shadowScale = Math.max(0.45, 1 - arcLift * 2.2);
     ctx.save();
     ctx.beginPath();
@@ -275,8 +370,7 @@ export class CourtSimulator {
     ctx.fillStyle = 'rgba(0, 0, 0, 0.38)';
     ctx.fill();
 
-    // Optic neon yellow-green pickleball (#ccf530 -> Hue ~72°, Sat ~80%, Val ~96%)
-    const radius = 8.5 + (groundY - 0.3) * 4;
+    const radius = (this.coverageMode === 'full' ? 8.5 : 10) + (groundY - 0.3) * 4;
     const grad = ctx.createRadialGradient(ballX - 2.5, ballY - 2.5, 1.5, ballX, ballY, radius);
     grad.addColorStop(0, '#ecff66');
     grad.addColorStop(0.65, '#ccf52e');
@@ -305,7 +399,6 @@ export class CourtSimulator {
     const zx = (zone.rect.x + zone.rect.w * 0.5) * w;
     const zy = (zone.rect.y + zone.rect.h * 0.55) * h;
 
-    // Smooth raise-in and lower-out motion
     const enter = Math.min(1, g.elapsed / 0.16);
     const exit = Math.min(1, (g.duration - g.elapsed) / 0.16);
     const lift = Math.min(enter, exit);
@@ -315,17 +408,13 @@ export class CourtSimulator {
     ctx.save();
     ctx.translate(zx, zy + yOffset);
 
-    // Draw high-contrast raised arm + open hand/paddle silhouette so background subtraction triggers genuinely
     ctx.fillStyle = '#f5d0b5';
-    // Forearm
     ctx.beginPath();
     ctx.roundRect(-14, 4, 28, 56, 10);
     ctx.fill();
-    // Palm
     ctx.beginPath();
     ctx.arc(0, -4, 22, 0, Math.PI * 2);
     ctx.fill();
-    // Fingers
     for (let i = -2; i <= 2; i++) {
       ctx.beginPath();
       ctx.roundRect(i * 9 - 3.5, -36 + Math.abs(i) * 3, 7, 26, 4);

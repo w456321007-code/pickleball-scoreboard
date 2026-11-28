@@ -1,6 +1,7 @@
 /**
  * PickleVision Main Application Controller
  * Connects ScoringEngine, VisionEngine, CourtSimulator, AudioFeedback,
+ * MultiCamSync (QR Code + Left/Right Half-Court split), Bounce Snapshot Replay,
  * Camera/Video streams, Screen Wake Lock API, Pointer 4-corner calibration, and LED Mode.
  */
 
@@ -8,6 +9,8 @@ import { PickleballScoringEngine } from './scoring-engine.js';
 import { AudioFeedback } from './audio-feedback.js';
 import { VisionEngine } from './vision-engine.js';
 import { CourtSimulator } from './simulator.js';
+import { renderQRCodeToCanvas } from './qrcode.js';
+import { MultiCamSync, normalizeRoomCode, roleDisplayName } from './multi-cam-sync.js';
 
 const STORAGE_KEY = 'picklevision_prefs_v1';
 
@@ -28,7 +31,7 @@ class PickleVisionApp {
     this.audio.voiceEnabled = this.prefs.voiceEnabled !== false;
 
     this.vision = new VisionEngine({
-      onVisionEvent: (ev) => this._handleVisionEvent(ev),
+      onVisionEvent: (ev) => this._handleLocalVisionEvent(ev),
     });
     if (this.prefs.visionConfig) {
       this.vision.updateConfig(this.prefs.visionConfig);
@@ -38,6 +41,15 @@ class PickleVisionApp {
     }
 
     this.simulator = new CourtSimulator(640, 360);
+    this.simulator.setCoverageMode(this.vision.config.coverageMode || 'full');
+
+    // Multi-Phone Sync Hub
+    this.sync = new MultiCamSync({
+      onStatusChange: (status) => this._renderSyncStatus(status),
+      onRemoteVisionEvent: (ev, meta) => this._handleRemoteVisionEvent(ev, meta),
+      onRemoteScoreSync: (snap) => this._renderScoreboard(snap, true),
+      onHostStateRequest: () => this.engine.getSnapshot(),
+    });
 
     // App runtime state
     this.sourceMode = 'sim'; // 'sim' | 'camera' | 'video'
@@ -52,6 +64,15 @@ class PickleVisionApp {
     this.confirmTimeout = null;
     this.toastTimeout = null;
 
+    // Multi-cam modal state
+    this.hostQrRole = 'left_half';
+    this.joinSelectedRole = 'left_half';
+    this.qrScanStream = null;
+    this.qrScanTimer = null;
+
+    // Instant Line-Call Snapshot history (max 12)
+    this.snapshots = [];
+
     // Screen Wake Lock API
     this.wakeLockSentinel = null;
     this.wakeLockDesired = false;
@@ -61,6 +82,7 @@ class PickleVisionApp {
     this._syncControlsFromState();
     this._renderScoreboard(this.engine.getSnapshot());
     this._setSourceMode('sim');
+    this._checkUrlAutoJoin();
     this._startLoop();
   }
 
@@ -87,6 +109,7 @@ class PickleVisionApp {
         actionMode: this.actionMode,
         courtQuad: this.vision.courtQuad,
         visionConfig: {
+          coverageMode: this.vision.config.coverageMode,
           ballTrackingEnabled: this.vision.config.ballTrackingEnabled,
           gestureEnabled: this.vision.config.gestureEnabled,
           hueCenter: this.vision.config.hueCenter,
@@ -107,10 +130,19 @@ class PickleVisionApp {
     const $ = (id) => document.getElementById(id);
     this.el = {
       // Topbar
+      btnMultiCam: $('btnMultiCam'),
+      multiCamBtnText: $('multiCamBtnText'),
       btnWakeLock: $('btnWakeLock'),
       btnVoiceToggle: $('btnVoiceToggle'),
       btnSoundToggle: $('btnSoundToggle'),
       btnLedMode: $('btnLedMode'),
+
+      // Sync Strip
+      syncStrip: $('syncStrip'),
+      syncRolePill: $('syncRolePill'),
+      syncSummaryText: $('syncSummaryText'),
+      btnSyncShowQr: $('btnSyncShowQr'),
+      btnSyncLeaveBar: $('btnSyncLeaveBar'),
 
       // Scoreboard
       leftTeamCard: $('leftTeamCard'),
@@ -141,7 +173,8 @@ class PickleVisionApp {
       btnResetMatch: $('btnResetMatch'),
 
       // Stage
-      sourceTabs: Array.from(document.querySelectorAll('.seg-tab')),
+      sourceTabs: Array.from(document.querySelectorAll('.seg-tab[data-source]')),
+      coverageButtons: Array.from(document.querySelectorAll('[data-coverage]')),
       telemetryFps: $('telemetryFps'),
       telemetryBall: $('telemetryBall'),
       telemetryLastEvent: $('telemetryLastEvent'),
@@ -175,13 +208,16 @@ class PickleVisionApp {
       btnVideoRestart: $('btnVideoRestart'),
       videoStatusText: $('videoStatusText'),
 
-      // Calibration bar
+      // Calibration & Snapshots
       btnEyedropper: $('btnEyedropper'),
       colorSwatch: $('colorSwatch'),
       btnLockQuad: $('btnLockQuad'),
       btnResetQuad: $('btnResetQuad'),
       btnRecalBg: $('btnRecalBg'),
       btnShowMask: $('btnShowMask'),
+      snapshotStrip: $('snapshotStrip'),
+      snapshotList: $('snapshotList'),
+      btnClearSnapshots: $('btnClearSnapshots'),
 
       // Vision settings
       btnActionAuto: $('btnActionAuto'),
@@ -228,6 +264,46 @@ class PickleVisionApp {
       btnLedRightWin: $('btnLedRightWin'),
       btnLedUndo: $('btnLedUndo'),
       btnLedSwap: $('btnLedSwap'),
+
+      // Multi-Cam Modal
+      multiCamModal: $('multiCamModal'),
+      btnCloseMultiCam: $('btnCloseMultiCam'),
+      tabMcHost: $('tabMcHost'),
+      tabMcJoin: $('tabMcJoin'),
+      panelMcHost: $('panelMcHost'),
+      panelMcJoin: $('panelMcJoin'),
+      hostRoomCode: $('hostRoomCode'),
+      btnStartHost: $('btnStartHost'),
+      btnStopHost: $('btnStopHost'),
+      hostQrArea: $('hostQrArea'),
+      btnQrRoleLeft: $('btnQrRoleLeft'),
+      btnQrRoleRight: $('btnQrRoleRight'),
+      qrCanvas: $('qrCanvas'),
+      qrHintText: $('qrHintText'),
+      btnCopyInvite: $('btnCopyInvite'),
+      btnOpenTestLeft: $('btnOpenTestLeft'),
+      btnOpenTestRight: $('btnOpenTestRight'),
+      hostPeerCount: $('hostPeerCount'),
+      hostPeerList: $('hostPeerList'),
+      btnJoinRoleLeft: $('btnJoinRoleLeft'),
+      btnJoinRoleRight: $('btnJoinRoleRight'),
+      inputJoinCode: $('inputJoinCode'),
+      btnJoinRoom: $('btnJoinRoom'),
+      btnScanQr: $('btnScanQr'),
+      scanQrStatus: $('scanQrStatus'),
+      qrScannerWrap: $('qrScannerWrap'),
+      qrScanVideo: $('qrScanVideo'),
+      btnStopScanQr: $('btnStopScanQr'),
+      joinActiveBox: $('joinActiveBox'),
+      joinStatusText: $('joinStatusText'),
+      btnLeaveJoin: $('btnLeaveJoin'),
+
+      // Snapshot Lightbox Modal
+      snapshotModal: $('snapshotModal'),
+      btnCloseSnapshot: $('btnCloseSnapshot'),
+      snapshotModalTitle: $('snapshotModalTitle'),
+      snapshotModalImg: $('snapshotModalImg'),
+      snapshotModalMeta: $('snapshotModalMeta'),
     };
 
     this.overlayCtx = this.el.overlayCanvas.getContext('2d');
@@ -235,7 +311,6 @@ class PickleVisionApp {
   }
 
   _bindEvents() {
-    // Unlock iOS Web Audio on first touch/click
     const unlockOnce = () => {
       this.audio.unlock();
       window.removeEventListener('pointerdown', unlockOnce);
@@ -245,6 +320,9 @@ class PickleVisionApp {
     // Subscribe to scoring engine updates
     this.engine.subscribe((snapshot, event) => {
       this._renderScoreboard(snapshot);
+      if (this.sync.role === 'host') {
+        this.sync.broadcastScoreSnapshot(snapshot);
+      }
       if (event) {
         this.audio.playForEvent(event);
         if (event.speech && event.type !== 'rename' && event.type !== 'config') {
@@ -255,6 +333,10 @@ class PickleVisionApp {
     });
 
     // Topbar toggles
+    this.el.btnMultiCam.addEventListener('click', () => this._openMultiCamModal());
+    this.el.btnSyncShowQr.addEventListener('click', () => this._openMultiCamModal());
+    this.el.btnSyncLeaveBar.addEventListener('click', () => this.sync.leave());
+
     this.el.btnWakeLock.addEventListener('click', () => this._toggleWakeLock());
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && this.wakeLockDesired) {
@@ -265,9 +347,7 @@ class PickleVisionApp {
     this.el.btnVoiceToggle.addEventListener('click', () => {
       this.audio.voiceEnabled = !this.audio.voiceEnabled;
       this.el.btnVoiceToggle.classList.toggle('active', this.audio.voiceEnabled);
-      if (this.audio.voiceEnabled) {
-        this.audio.speak('語音報分已開啟');
-      }
+      if (this.audio.voiceEnabled) this.audio.speak('語音報分已開啟');
       this._savePrefs();
     });
 
@@ -297,7 +377,6 @@ class PickleVisionApp {
       this.engine.adjustScore(this.engine.getTeamOnSide('right'), -1)
     );
 
-    // Editable team names (bind to whichever logical team is currently on left/right)
     this.el.leftTeamName.addEventListener('change', (e) => {
       this.engine.setTeamName(this.engine.getTeamOnSide('left'), e.target.value);
     });
@@ -305,7 +384,6 @@ class PickleVisionApp {
       this.engine.setTeamName(this.engine.getTeamOnSide('right'), e.target.value);
     });
 
-    // Quick center actions
     this.el.btnSwapSides.addEventListener('click', () => this.engine.swapSides());
     this.el.btnSwitchServe.addEventListener('click', () => this.engine.switchServe());
     this.el.btnCycleServer.addEventListener('click', () => this.engine.cycleServerNumber());
@@ -325,6 +403,11 @@ class PickleVisionApp {
     // Source tabs
     for (const tab of this.el.sourceTabs) {
       tab.addEventListener('click', () => this._setSourceMode(tab.dataset.source));
+    }
+
+    // Split-Court Coverage Mode buttons
+    for (const btn of this.el.coverageButtons) {
+      btn.addEventListener('click', () => this._setCoverageMode(btn.dataset.coverage, true));
     }
 
     // Simulator scenario triggers
@@ -352,20 +435,14 @@ class PickleVisionApp {
 
     // Camera controls
     this.el.btnCameraToggle.addEventListener('click', () => {
-      if (this.cameraStream) {
-        this._stopCamera();
-      } else {
-        this._startCamera();
-      }
+      if (this.cameraStream) this._stopCamera();
+      else this._startCamera();
     });
     this.el.btnFlipCamera.addEventListener('click', () => this._flipCamera());
     this.el.btnRecalBgCam.addEventListener('click', () => this._recalibrateBackground());
     this.el.btnPlaceholderAction.addEventListener('click', () => {
-      if (this.sourceMode === 'camera') {
-        this._startCamera();
-      } else if (this.sourceMode === 'video') {
-        this.el.videoFileInput.click();
-      }
+      if (this.sourceMode === 'camera') this._startCamera();
+      else if (this.sourceMode === 'video') this.el.videoFileInput.click();
     });
 
     // Video upload controls
@@ -391,7 +468,7 @@ class PickleVisionApp {
       this.vision.resetBackgroundModel();
     });
 
-    // Calibration & Eyedropper buttons
+    // Calibration & Eyedropper
     this.el.btnEyedropper.addEventListener('click', () => {
       this.eyedropperMode = !this.eyedropperMode;
       this.el.btnEyedropper.classList.toggle('active', this.eyedropperMode);
@@ -414,7 +491,19 @@ class PickleVisionApp {
       this.el.btnShowMask.classList.toggle('active', this.vision.config.showMask);
     });
 
-    // Overlay Pointer Events (Touch + Mouse 4-corner dragging & Eyedropper)
+    // Snapshots clear & modal close
+    this.el.btnClearSnapshots.addEventListener('click', () => {
+      this.snapshots = [];
+      this._renderSnapshots();
+    });
+    this.el.btnCloseSnapshot.addEventListener('click', () => {
+      this.el.snapshotModal.hidden = true;
+    });
+    this.el.snapshotModal.addEventListener('click', (e) => {
+      if (e.target === this.el.snapshotModal) this.el.snapshotModal.hidden = true;
+    });
+
+    // Overlay Pointer Events
     this._bindOverlayPointerEvents();
 
     // Confirm bar & Toast actions
@@ -500,16 +589,301 @@ class PickleVisionApp {
       this.engine.configure({ winByTwo: e.target.checked });
     });
 
-    // Keyboard shortcuts for desktop courtside convenience
+    // Multi-Cam Modal Events
+    this._bindMultiCamModalEvents();
+
+    // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-      if (e.key === 'Escape' && !this.el.ledOverlay.hidden) {
-        this._exitLedMode();
+      if (e.key === 'Escape') {
+        if (!this.el.ledOverlay.hidden) this._exitLedMode();
+        if (!this.el.multiCamModal.hidden) this._closeMultiCamModal();
+        if (!this.el.snapshotModal.hidden) this.el.snapshotModal.hidden = true;
       } else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         this.engine.undo();
       }
     });
+  }
+
+  _bindMultiCamModalEvents() {
+    this.el.btnCloseMultiCam.addEventListener('click', () => this._closeMultiCamModal());
+    this.el.multiCamModal.addEventListener('click', (e) => {
+      if (e.target === this.el.multiCamModal) this._closeMultiCamModal();
+    });
+
+    this.el.tabMcHost.addEventListener('click', () => this._switchMultiCamTab('host'));
+    this.el.tabMcJoin.addEventListener('click', () => this._switchMultiCamTab('join'));
+
+    this.el.btnStartHost.addEventListener('click', () => {
+      const code = this.sync.startHost();
+      this.el.hostRoomCode.textContent = code;
+      this.el.hostQrArea.hidden = false;
+      this.el.btnStartHost.hidden = true;
+      this.el.btnStopHost.hidden = false;
+      this._renderHostQr();
+      this._showToast(`已建立多機房間 ${code}，請副手機掃碼加入`, false);
+    });
+
+    this.el.btnStopHost.addEventListener('click', () => {
+      this.sync.leave();
+    });
+
+    this.el.btnQrRoleLeft.addEventListener('click', () => {
+      this.hostQrRole = 'left_half';
+      this.el.btnQrRoleLeft.classList.add('active');
+      this.el.btnQrRoleRight.classList.remove('active');
+      this._renderHostQr();
+    });
+    this.el.btnQrRoleRight.addEventListener('click', () => {
+      this.hostQrRole = 'right_half';
+      this.el.btnQrRoleRight.classList.add('active');
+      this.el.btnQrRoleLeft.classList.remove('active');
+      this._renderHostQr();
+    });
+
+    this.el.btnCopyInvite.addEventListener('click', async () => {
+      const url = this._buildInviteUrl(this.sync.roomCode, this.hostQrRole);
+      try {
+        await navigator.clipboard.writeText(url);
+        this._showToast('已複製連線網址，可傳給場邊另一支手機開啟', false);
+      } catch {
+        this._showToast(`連線代碼：${this.sync.roomCode}`, false);
+      }
+    });
+
+    this.el.btnOpenTestLeft.addEventListener('click', () => {
+      window.open(this._buildInviteUrl(this.sync.roomCode, 'left_half'), '_blank', 'noopener');
+    });
+    this.el.btnOpenTestRight.addEventListener('click', () => {
+      window.open(this._buildInviteUrl(this.sync.roomCode, 'right_half'), '_blank', 'noopener');
+    });
+
+    // Join tab
+    this.el.btnJoinRoleLeft.addEventListener('click', () => {
+      this.joinSelectedRole = 'left_half';
+      this.el.btnJoinRoleLeft.classList.add('active');
+      this.el.btnJoinRoleRight.classList.remove('active');
+    });
+    this.el.btnJoinRoleRight.addEventListener('click', () => {
+      this.joinSelectedRole = 'right_half';
+      this.el.btnJoinRoleRight.classList.add('active');
+      this.el.btnJoinRoleLeft.classList.remove('active');
+    });
+
+    this.el.btnJoinRoom.addEventListener('click', () => {
+      const code = normalizeRoomCode(this.el.inputJoinCode.value);
+      if (code.length < 4) {
+        this._showToast('請輸入至少 4 碼的房間代碼', false);
+        return;
+      }
+      this._joinAsCameraNode(code, this.joinSelectedRole);
+    });
+
+    this.el.btnLeaveJoin.addEventListener('click', () => this.sync.leave());
+    this.el.btnScanQr.addEventListener('click', () => this._startInAppQrScanner());
+    this.el.btnStopScanQr.addEventListener('click', () => this._stopInAppQrScanner());
+  }
+
+  _checkUrlAutoJoin() {
+    const params = new URLSearchParams(window.location.search);
+    const room = normalizeRoomCode(params.get('room'));
+    const role = params.get('role');
+    if (room.length >= 4 && (role === 'left_half' || role === 'right_half')) {
+      this._joinAsCameraNode(room, role, true);
+    }
+  }
+
+  _joinAsCameraNode(roomCode, role, fromQrLink = false) {
+    this._stopInAppQrScanner();
+    this.sync.joinAsCamera(roomCode, role);
+    this._setCoverageMode(role, true);
+    this._closeMultiCamModal();
+
+    const label = role === 'left_half' ? '左半場鏡頭' : '右半場鏡頭';
+    this._showToast(`已以「${label}」加入房間 ${roomCode}，偵測事件將即時回傳主控台`, false);
+
+    if (fromQrLink) {
+      // Switch to Camera tab if user opened from a phone QR scan, while keeping simulator 1-tap away
+      this._setSourceMode('camera');
+    }
+  }
+
+  _buildInviteUrl(roomCode, role) {
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return `${base}?room=${encodeURIComponent(roomCode)}&role=${encodeURIComponent(role)}`;
+  }
+
+  _renderHostQr() {
+    if (!this.sync.roomCode) return;
+    const url = this._buildInviteUrl(this.sync.roomCode, this.hostQrRole);
+    renderQRCodeToCanvas(this.el.qrCanvas, url, {
+      darkColor: '#0b121c',
+      lightColor: '#ffffff',
+      quietZone: 4,
+    });
+    const roleName = this.hostQrRole === 'left_half' ? '左半場鏡頭' : '右半場鏡頭';
+    this.el.qrHintText.innerHTML = `用另一支手機的「原生相機」掃描此 QR Code，即自動以<strong>${roleName}</strong>連線！`;
+  }
+
+  _openMultiCamModal() {
+    this.el.multiCamModal.hidden = false;
+    if (this.sync.role === 'left_half' || this.sync.role === 'right_half') {
+      this._switchMultiCamTab('join');
+    } else {
+      this._switchMultiCamTab('host');
+      if (this.sync.role === 'host') this._renderHostQr();
+    }
+  }
+
+  _closeMultiCamModal() {
+    this._stopInAppQrScanner();
+    this.el.multiCamModal.hidden = true;
+  }
+
+  _switchMultiCamTab(tab) {
+    const isHost = tab === 'host';
+    this.el.tabMcHost.classList.toggle('active', isHost);
+    this.el.tabMcJoin.classList.toggle('active', !isHost);
+    this.el.panelMcHost.hidden = !isHost;
+    this.el.panelMcJoin.hidden = isHost;
+    if (isHost) this._stopInAppQrScanner();
+  }
+
+  async _startInAppQrScanner() {
+    if (!('BarcodeDetector' in window)) {
+      this.el.scanQrStatus.textContent =
+        '此瀏覽器未內建網頁條碼掃描（例如 iOS Safari），請直接使用手機「內建相機」對準主機 QR Code 掃描即可自動開啟並連線！';
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this.el.scanQrStatus.textContent = '無法存取相機，請直接輸入 6 碼房間代碼。';
+      return;
+    }
+
+    try {
+      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      this.qrScanStream = stream;
+      const vid = this.el.qrScanVideo;
+      vid.srcObject = stream;
+      await vid.play();
+      this.el.qrScannerWrap.hidden = false;
+      this.el.scanQrStatus.textContent = '請將鏡頭對準主控台的 QR Code...';
+
+      this.qrScanTimer = setInterval(async () => {
+        if (!this.qrScanStream || vid.readyState < 2) return;
+        try {
+          const codes = await detector.detect(vid);
+          if (codes.length > 0) {
+            const raw = codes[0].rawValue || '';
+            const parsed = this._parseQrInvite(raw);
+            if (parsed.room) {
+              this._stopInAppQrScanner();
+              this._joinAsCameraNode(parsed.room, parsed.role || this.joinSelectedRole);
+            }
+          }
+        } catch {}
+      }, 280);
+    } catch (err) {
+      this.el.scanQrStatus.textContent = `無法開啟掃碼鏡頭（${err.name}），請直接輸入房間代碼或用原生相機掃碼。`;
+    }
+  }
+
+  _stopInAppQrScanner() {
+    clearInterval(this.qrScanTimer);
+    this.qrScanTimer = null;
+    if (this.qrScanStream) {
+      for (const t of this.qrScanStream.getTracks()) t.stop();
+      this.qrScanStream = null;
+    }
+    this.el.qrScanVideo.srcObject = null;
+    this.el.qrScannerWrap.hidden = true;
+  }
+
+  _parseQrInvite(raw) {
+    try {
+      const u = new URL(raw);
+      return {
+        room: normalizeRoomCode(u.searchParams.get('room')),
+        role: u.searchParams.get('role'),
+      };
+    } catch {
+      return { room: normalizeRoomCode(raw), role: null };
+    }
+  }
+
+  _renderSyncStatus(status) {
+    const active = status.role !== 'standalone';
+    const count = status.peers.length;
+
+    this.el.btnMultiCam.classList.toggle('active', active);
+    this.el.multiCamBtnText.textContent = active
+      ? status.role === 'host'
+        ? `主控 (${count} 鏡頭)`
+        : `${status.roleLabel}`
+      : '多機掃碼';
+
+    this.el.syncStrip.hidden = !active;
+    if (active) {
+      this.el.syncRolePill.textContent = status.roleLabel;
+      const connMap = {
+        connecting: '連線中...',
+        connected: '已連線',
+        reconnecting: '重新連線中...',
+        idle: '待命',
+      };
+      const connText = connMap[status.connectionState] || status.connectionState;
+      this.el.syncSummaryText.textContent =
+        status.role === 'host'
+          ? `房間 ${status.roomCode} · ${connText} · 已串連 ${count} 台副鏡頭`
+          : `房間 ${status.roomCode} · ${connText} · 偵測事件自動回傳主控台`;
+      this.el.btnSyncShowQr.hidden = status.role !== 'host';
+    }
+
+    // Update modal UI
+    if (status.role === 'host') {
+      this.el.hostRoomCode.textContent = status.roomCode;
+      this.el.hostQrArea.hidden = false;
+      this.el.btnStartHost.hidden = true;
+      this.el.btnStopHost.hidden = false;
+    } else {
+      this.el.hostRoomCode.textContent = '尚未建立';
+      this.el.hostQrArea.hidden = true;
+      this.el.btnStartHost.hidden = false;
+      this.el.btnStopHost.hidden = true;
+    }
+
+    this.el.hostPeerCount.textContent = `${count} 台`;
+    if (count === 0) {
+      this.el.hostPeerList.innerHTML = '<li class="peer-empty">尚未有副鏡頭連線</li>';
+    } else {
+      this.el.hostPeerList.innerHTML = status.peers
+        .map((p) => {
+          const rtt = p.rttMs ? ` · ${p.rttMs}ms` : '';
+          return `<li><span><strong>${this._escapeHtml(p.roleLabel)}</strong></span><span class="peer-badge">${this._escapeHtml(p.transport)}${rtt}</span></li>`;
+        })
+        .join('');
+    }
+
+    const isNode = status.role === 'left_half' || status.role === 'right_half';
+    this.el.joinActiveBox.hidden = !isNode;
+    if (isNode) {
+      this.el.joinStatusText.textContent = `已加入房間 ${status.roomCode}（${status.roleLabel} · ${count > 0 ? '已找到主控台' : '等待主控台回應'}）`;
+    }
+  }
+
+  _setCoverageMode(mode, resetQuad = true) {
+    this.vision.setCoverageMode(mode, resetQuad);
+    this.simulator.setCoverageMode(mode);
+    for (const btn of this.el.coverageButtons) {
+      btn.classList.toggle('active', btn.dataset.coverage === mode);
+    }
+    this.el.sliderNetOffset.disabled = mode !== 'full';
+    this._savePrefs();
   }
 
   _bindOverlayPointerEvents() {
@@ -527,7 +901,6 @@ class PickleVisionApp {
     canvas.addEventListener('pointerdown', (e) => {
       const { x, y, rect } = getNormalizedPos(e);
 
-      // Eyedropper mode: sample ball color at tapped pixel
       if (this.eyedropperMode) {
         const sampled = this.vision.sampleColorAt(x, y);
         this.eyedropperMode = false;
@@ -544,7 +917,6 @@ class PickleVisionApp {
 
       if (this.calibrationLocked) return;
 
-      // Hit-test 4 draggable court corners (generous 38px touch radius)
       const q = this.vision.courtQuad;
       let nearest = null;
       let nearestDist = 38;
@@ -588,6 +960,11 @@ class PickleVisionApp {
     this._setActionMode(this.actionMode, false);
 
     const cfg = this.vision.config;
+    for (const btn of this.el.coverageButtons) {
+      btn.classList.toggle('active', btn.dataset.coverage === (cfg.coverageMode || 'full'));
+    }
+    this.el.sliderNetOffset.disabled = (cfg.coverageMode || 'full') !== 'full';
+
     this.el.chkBallTrack.checked = cfg.ballTrackingEnabled;
     this.el.chkGesture.checked = cfg.gestureEnabled;
     this.el.sliderHue.value = String(cfg.hueCenter);
@@ -619,13 +996,12 @@ class PickleVisionApp {
     if (save) this._savePrefs();
   }
 
-  _renderScoreboard(snap) {
+  _renderScoreboard(snap, isRemoteMirror = false) {
     const leftId = snap.sides.left;
     const rightId = snap.sides.right;
     const leftTeam = snap.teams[leftId];
     const rightTeam = snap.teams[rightId];
 
-    // Team colors follow the logical team even after swapSides!
     this.el.leftScoreValue.style.color = leftTeam.color;
     this.el.rightScoreValue.style.color = rightTeam.color;
     this.el.btnLeftRally.style.background = leftTeam.color;
@@ -655,22 +1031,22 @@ class PickleVisionApp {
     this.el.leftServeText.textContent = serveLabel;
     this.el.rightServeText.textContent = serveLabel;
 
-    // Center telemetry
     this.el.ruleMetaLabel.textContent = `${snap.mode === 'doubles' ? '雙打' : '單打'} · ${snap.targetScore}分制 · ${snap.winByTwo ? '領先2分' : '先達標'}`;
     this.el.officialCallout.textContent = snap.callout;
     this.el.serviceCourtBadge.textContent = snap.serviceCourt.label;
-    this.el.btnUndo.disabled = !snap.canUndo;
+    if (!isRemoteMirror) {
+      this.el.btnUndo.disabled = !snap.canUndo;
+    }
     this.el.btnCycleServer.hidden = snap.mode !== 'doubles';
 
-    // Game point / Deuce / Winner banner
     let bannerText = '';
     let isWin = false;
     if (snap.winner) {
       bannerText = `🏆 ${snap.teams[snap.winner].name} 獲勝！`;
       isWin = true;
-    } else if (snap.gamePoint.isGamePoint) {
+    } else if (snap.gamePoint?.isGamePoint) {
       bannerText = `⚡ ${snap.gamePoint.label}`;
-    } else if (snap.gamePoint.isDeuce) {
+    } else if (snap.gamePoint?.isDeuce) {
       bannerText = `🔥 ${snap.gamePoint.label}`;
     }
 
@@ -678,7 +1054,6 @@ class PickleVisionApp {
     this.el.matchStatusBanner.textContent = bannerText;
     this.el.matchStatusBanner.classList.toggle('is-win', isWin);
 
-    // Rules panel active pills
     this.el.btnModeDoubles.classList.toggle('active', snap.mode === 'doubles');
     this.el.btnModeSingles.classList.toggle('active', snap.mode === 'singles');
     this.el.chkWinByTwo.checked = snap.winByTwo;
@@ -686,30 +1061,31 @@ class PickleVisionApp {
       btn.classList.toggle('active', Number(btn.dataset.target) === snap.targetScore);
     }
 
-    // Event log
-    this.el.logCount.textContent = `${snap.logs.length} 筆`;
-    this.el.eventLog.innerHTML = snap.logs
-      .slice(0, 30)
-      .map((item) => {
-        const tagClass =
-          item.source === 'vision'
-            ? 'src-vision'
-            : item.source === 'gesture'
-              ? 'src-gesture'
-              : '';
-        const tagText =
-          item.source === 'vision'
-            ? '球路'
-            : item.source === 'gesture'
-              ? '手勢'
-              : item.source === 'system'
-                ? '系統'
-                : '手動';
-        return `<li><span class="log-time">${item.time}</span><span class="log-tag ${tagClass}">${tagText}</span><span>${this._escapeHtml(item.summary)}</span></li>`;
-      })
-      .join('');
+    if (!isRemoteMirror && Array.isArray(snap.logs)) {
+      this.el.logCount.textContent = `${snap.logs.length} 筆`;
+      this.el.eventLog.innerHTML = snap.logs
+        .slice(0, 30)
+        .map((item) => {
+          const tagClass =
+            item.source === 'vision'
+              ? 'src-vision'
+              : item.source === 'gesture'
+                ? 'src-gesture'
+                : '';
+          const tagText =
+            item.source === 'vision'
+              ? '球路'
+              : item.source === 'gesture'
+                ? '手勢'
+                : item.source === 'system'
+                  ? '系統'
+                  : '手動';
+          return `<li><span class="log-time">${item.time}</span><span class="log-tag ${tagClass}">${tagText}</span><span>${this._escapeHtml(item.summary)}</span></li>`;
+        })
+        .join('');
+    }
 
-    // Sync High-Contrast LED Mode
+    // Sync LED Mode
     this.el.ledModeTag.textContent = `${snap.mode === 'doubles' ? '雙打' : '單打'} · ${snap.targetScore}分`;
     this.el.ledCallout.textContent = snap.callout;
     this.el.ledCourtTag.textContent = snap.serviceCourt.shortLabel;
@@ -731,7 +1107,9 @@ class PickleVisionApp {
     this.el.ledRightServe.hidden = !rightServing;
     this.el.ledLeftServe.textContent = `● ${serveLabel}`;
     this.el.ledRightServe.textContent = `● ${serveLabel}`;
-    this.el.btnLedUndo.disabled = !snap.canUndo;
+    if (!isRemoteMirror) {
+      this.el.btnLedUndo.disabled = !snap.canUndo;
+    }
   }
 
   _escapeHtml(str) {
@@ -742,9 +1120,40 @@ class PickleVisionApp {
   }
 
   /* ========================================================================
-     Vision Event Handling (Auto Score vs Confirmation Bar)
+     Vision Events (Local + Remote Half-Court Cameras) & Snapshot Replay
      ======================================================================== */
-  _handleVisionEvent(ev) {
+  _handleLocalVisionEvent(ev) {
+    if (ev.snapshotDataUrl) {
+      this._recordSnapshot(ev, '本機鏡頭');
+    }
+
+    // If acting as a remote Camera Node (left_half / right_half), forward to Host!
+    if (this.sync.role === 'left_half' || this.sync.role === 'right_half') {
+      if (ev.kind === 'gesture') this.audio.playGestureTrigger();
+      else if (ev.kind === 'ball_out') this.audio.playOutFault();
+
+      this.sync.sendVisionEvent(ev);
+      this._showToast(`已回傳主控台：${ev.reason}`, false);
+      return;
+    }
+
+    this._processVisionEventOnHost(ev, null);
+  }
+
+  _handleRemoteVisionEvent(ev, meta) {
+    const camLabel = meta.roleLabel || '遠端鏡頭';
+    if (ev.snapshotDataUrl) {
+      this._recordSnapshot(ev, camLabel);
+    }
+    const tagged = {
+      ...ev,
+      reason: `[${camLabel}] ${ev.reason}`,
+      remoteMeta: meta,
+    };
+    this._processVisionEventOnHost(tagged, camLabel);
+  }
+
+  _processVisionEventOnHost(ev, camLabel) {
     if (ev.kind === 'gesture') {
       this.audio.playGestureTrigger();
     } else if (ev.kind === 'ball_out') {
@@ -752,7 +1161,7 @@ class PickleVisionApp {
     }
 
     if (this.actionMode === 'confirm') {
-      this._showConfirmBar(ev);
+      this._showConfirmBar(ev, camLabel);
     } else {
       this._applyVisionEvent(ev, true);
     }
@@ -781,10 +1190,53 @@ class PickleVisionApp {
     }
   }
 
-  _showConfirmBar(ev) {
+  _recordSnapshot(ev, cameraSource) {
+    const now = new Date();
+    const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+    this.snapshots.unshift({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      dataUrl: ev.snapshotDataUrl,
+      title: ev.reason || '落點判定',
+      meta: `${cameraSource} · ${time}`,
+      detail: ev.detail || '',
+    });
+    if (this.snapshots.length > 10) this.snapshots.length = 10;
+    this._renderSnapshots();
+  }
+
+  _renderSnapshots() {
+    this.el.snapshotStrip.hidden = this.snapshots.length === 0;
+    if (this.snapshots.length === 0) {
+      this.el.snapshotList.innerHTML = '';
+      return;
+    }
+    this.el.snapshotList.innerHTML = this.snapshots
+      .map(
+        (s, idx) => `
+        <button class="snapshot-card" type="button" data-snap-idx="${idx}">
+          <img src="${s.dataUrl}" alt="${this._escapeHtml(s.title)}" />
+          <span class="snapshot-card-title">${this._escapeHtml(s.title)}</span>
+          <span class="snapshot-card-meta">${this._escapeHtml(s.meta)}</span>
+        </button>`
+      )
+      .join('');
+
+    for (const card of this.el.snapshotList.querySelectorAll('[data-snap-idx]')) {
+      card.addEventListener('click', () => {
+        const s = this.snapshots[Number(card.dataset.snapIdx)];
+        if (!s) return;
+        this.el.snapshotModalTitle.textContent = s.title;
+        this.el.snapshotModalImg.src = s.dataUrl;
+        this.el.snapshotModalMeta.textContent = `${s.meta}${s.detail ? ` — ${s.detail}` : ''}`;
+        this.el.snapshotModal.hidden = false;
+      });
+    }
+  }
+
+  _showConfirmBar(ev, camLabel = null) {
     const snap = this.engine.getSnapshot();
     this.pendingConfirmEvent = ev;
-    this.el.confirmBadge.textContent = ev.kind === 'gesture' ? '舉手手勢' : '球路落點';
+    this.el.confirmBadge.textContent = camLabel || (ev.kind === 'gesture' ? '舉手手勢' : '球路落點');
 
     if (ev.action === 'undo') {
       this.el.confirmText.textContent = '偵測到正上方手勢 → 復原上一步？';
@@ -918,9 +1370,7 @@ class PickleVisionApp {
 
   _stopCamera() {
     if (this.cameraStream) {
-      for (const track of this.cameraStream.getTracks()) {
-        track.stop();
-      }
+      for (const track of this.cameraStream.getTracks()) track.stop();
       this.cameraStream = null;
     }
     if (this.el.sourceVideo.srcObject) {
@@ -943,9 +1393,7 @@ class PickleVisionApp {
   }
 
   _loadVideoFile(file) {
-    if (this.videoObjectUrl) {
-      URL.revokeObjectURL(this.videoObjectUrl);
-    }
+    if (this.videoObjectUrl) URL.revokeObjectURL(this.videoObjectUrl);
     this.videoObjectUrl = URL.createObjectURL(file);
     const vid = this.el.sourceVideo;
     vid.srcObject = null;
@@ -1010,9 +1458,7 @@ class PickleVisionApp {
     if (this.wakeLockSentinel) {
       try {
         await this.wakeLockSentinel.release();
-      } catch {
-        // ignore
-      }
+      } catch {}
       this.wakeLockSentinel = null;
     }
     this.el.btnWakeLock.classList.remove('active');
@@ -1060,7 +1506,6 @@ class PickleVisionApp {
         this.vision.processFrame(frameSource, nowMs);
       }
 
-      // Render crisp overlay
       const snap = this.engine.getSnapshot();
       const leftTeam = snap.teams[snap.sides.left];
       const rightTeam = snap.teams[snap.sides.right];
@@ -1080,7 +1525,6 @@ class PickleVisionApp {
         }
       );
 
-      // Update lightweight telemetry badges
       this.el.telemetryFps.textContent = `${this.vision.stats.fps} FPS`;
       this.el.telemetryBall.textContent = this.vision.stats.ballDetected
         ? `球體：鎖定 (${this.vision.stats.ballPixels}px)`
