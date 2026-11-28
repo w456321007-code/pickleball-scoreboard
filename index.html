@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="description" content="PickleVision 匹克球影像辨識自動計分電子板：純瀏覽器即時球路落點與舉手手勢辨識，支援官方雙打/單打規則、中文語音報分與高對比 LED 大螢幕模式。" />
+  <meta name="theme-color" content="#0b121c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="PickleVision" />
+  <title>PickleVision 匹克球影像辨識自動計分電子板</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="apple-touch-icon" sizes="192x192" href="./assets/icon-192.png" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <!-- Top Compact Navigation / Hardware Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <img src="./assets/icon.svg" alt="PickleVision" class="brand-logo" width="32" height="32" />
+      <div class="brand-text">
+        <h1>PickleVision</h1>
+        <span class="brand-sub">匹克球影像辨識電子板</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnWakeLock" class="pill-btn" type="button" title="防止比賽中途螢幕自動鎖屏">
+        <span class="dot" id="wakeLockDot"></span>
+        <span>螢幕常亮</span>
+      </button>
+      <button id="btnVoiceToggle" class="pill-btn active" type="button" title="中文語音報分">
+        <span>語音報分</span>
+      </button>
+      <button id="btnSoundToggle" class="pill-btn active" type="button" title="裁判提示音效">
+        <span>音效</span>
+      </button>
+      <button id="btnLedMode" class="pill-btn pill-accent" type="button" title="開啟高對比大螢幕 LED 模式">
+        <span>LED 大屏</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="app-shell">
+    <!-- Hero Official Scoreboard -->
+    <section class="scoreboard-panel" aria-label="官方即時記分板">
+      <div class="scoreboard-grid">
+        <!-- Left Court Team -->
+        <article class="team-card team-left" id="leftTeamCard">
+          <div class="team-card-head">
+            <span class="court-pos-tag">畫面左側</span>
+            <span class="serve-badge" id="leftServeBadge" hidden>
+              <span class="ball-dot"></span>
+              <span id="leftServeText">發球 #2</span>
+            </span>
+          </div>
+          <input
+            id="leftTeamName"
+            class="team-name-input"
+            type="text"
+            maxlength="18"
+            value="藍隊"
+            aria-label="左側隊伍名稱"
+          />
+          <div class="score-display" id="leftScoreValue">0</div>
+          <div class="team-controls">
+            <button id="btnLeftRally" class="btn-rally btn-rally-left" type="button">
+              左方贏球
+            </button>
+            <div class="micro-adjust">
+              <button id="btnLeftMinus" class="btn-icon-sm" type="button" aria-label="左側減一分">−1</button>
+              <button id="btnLeftPlus" class="btn-icon-sm" type="button" aria-label="左側加一分">+1</button>
+            </div>
+          </div>
+        </article>
+
+        <!-- Center Official Callout & Quick Controls -->
+        <div class="callout-center">
+          <div class="rule-meta" id="ruleMetaLabel">雙打 · 11分制 · 領先2分</div>
+          <div class="official-callout" id="officialCallout" aria-live="polite">0-0-2</div>
+          <div class="service-court-chip" id="serviceCourtBadge">右發球區（偶數）</div>
+          <div class="status-banner" id="matchStatusBanner" hidden></div>
+
+          <div class="quick-actions">
+            <button id="btnSwapSides" class="btn-secondary" type="button" title="交換鏡頭左右兩側對應隊伍">
+              ⇄ 左右換場
+            </button>
+            <button id="btnSwitchServe" class="btn-secondary" type="button" title="手動切換發球權">
+              切換發球
+            </button>
+            <button id="btnCycleServer" class="btn-secondary" type="button" title="切換第1/第2發球手">
+              1/2 發
+            </button>
+            <button id="btnUndo" class="btn-secondary btn-undo" type="button" disabled title="復原上一步">
+              ↶ 復原
+            </button>
+            <button id="btnSpeakNow" class="btn-secondary" type="button" title="立即語音報分">
+              🔊 報分
+            </button>
+            <button id="btnResetMatch" class="btn-danger-ghost" type="button" title="重新開局">
+              重開
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Court Team -->
+        <article class="team-card team-right" id="rightTeamCard">
+          <div class="team-card-head">
+            <span class="court-pos-tag">畫面右側</span>
+            <span class="serve-badge" id="rightServeBadge" hidden>
+              <span class="ball-dot"></span>
+              <span id="rightServeText">發球 #1</span>
+            </span>
+          </div>
+          <input
+            id="rightTeamName"
+            class="team-name-input"
+            type="text"
+            maxlength="18"
+            value="橘隊"
+            aria-label="右側隊伍名稱"
+          />
+          <div class="score-display" id="rightScoreValue">0</div>
+          <div class="team-controls">
+            <button id="btnRightRally" class="btn-rally btn-rally-right" type="button">
+              右方贏球
+            </button>
+            <div class="micro-adjust">
+              <button id="btnRightMinus" class="btn-icon-sm" type="button" aria-label="右側減一分">−1</button>
+              <button id="btnRightPlus" class="btn-icon-sm" type="button" aria-label="右側加一分">+1</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Hybrid Vision Stage -->
+    <section class="vision-stage-panel" aria-label="混合式影像辨識畫面">
+      <div class="stage-header">
+        <div class="segmented-tabs" role="tablist" aria-label="影像來源切換">
+          <button id="tabSim" class="seg-tab active" role="tab" aria-selected="true" data-source="sim" type="button">
+            虛擬球場模擬
+          </button>
+          <button id="tabCamera" class="seg-tab" role="tab" aria-selected="false" data-source="camera" type="button">
+            即時攝影機
+          </button>
+          <button id="tabVideo" class="seg-tab" role="tab" aria-selected="false" data-source="video" type="button">
+            上傳比賽影片
+          </button>
+        </div>
+
+        <div class="vision-telemetry">
+          <span class="telemetry-chip" id="telemetryFps">0 FPS</span>
+          <span class="telemetry-chip" id="telemetryBall">球體：搜尋中</span>
+          <span class="telemetry-chip" id="telemetryLastEvent">待命中</span>
+        </div>
+      </div>
+
+      <!-- 16:9 Live Stage Viewport -->
+      <div class="viewport-wrap" id="viewportWrap">
+        <!-- iOS Safari compatible video element -->
+        <video
+          id="sourceVideo"
+          class="stage-media"
+          autoplay
+          playsinline
+          webkit-playsinline
+          muted
+          hidden
+        ></video>
+
+        <!-- Simulator / Video Mirror Canvas -->
+        <canvas id="simCanvas" class="stage-media" width="640" height="360"></canvas>
+
+        <!-- Interactive Overlay Canvas (4-corner court quad, ball trail, gesture zones) -->
+        <canvas id="overlayCanvas" class="stage-overlay" width="960" height="540"></canvas>
+
+        <!-- Camera/Video Empty Prompt Overlay -->
+        <div class="stage-placeholder" id="stagePlaceholder" hidden>
+          <p id="placeholderText">點擊下方「啟動攝影機」開始即時場邊辨識</p>
+          <button id="btnPlaceholderAction" class="btn-primary" type="button">啟動攝影機</button>
+        </div>
+
+        <!-- Floating Confirmation Bar (Confirm Mode) -->
+        <div class="confirm-bar" id="confirmBar" hidden role="alert">
+          <div class="confirm-info">
+            <span class="confirm-badge" id="confirmBadge">影像偵測</span>
+            <span class="confirm-text" id="confirmText">偵測到右區兩跳死球 → 左方贏球</span>
+          </div>
+          <div class="confirm-actions">
+            <button id="btnConfirmApply" class="btn-confirm-ok" type="button">確認套用</button>
+            <button id="btnConfirmDismiss" class="btn-confirm-cancel" type="button">忽略</button>
+          </div>
+        </div>
+
+        <!-- Floating Auto-Score Toast with One-Tap Undo -->
+        <div class="undo-toast" id="undoToast" hidden role="status">
+          <span class="undo-toast-text" id="undoToastText">自動計分已套用</span>
+          <button id="btnToastUndo" class="btn-toast-undo" type="button">誤判復原</button>
+        </div>
+      </div>
+
+      <!-- Contextual Source Action Toolbar -->
+      <div class="source-toolbar" id="toolbarSim">
+        <span class="toolbar-label">一鍵情境模擬：</span>
+        <button class="btn-chip" data-sim="double_bounce_right" type="button">右區兩跳（左贏）</button>
+        <button class="btn-chip" data-sim="double_bounce_left" type="button">左區兩跳（右贏）</button>
+        <button class="btn-chip" data-sim="out_right" type="button">左擊出界（右贏）</button>
+        <button class="btn-chip" data-sim="out_left" type="button">右擊出界（左贏）</button>
+        <button class="btn-chip btn-chip-blue" data-sim="gesture_left" type="button">✋ 舉左手</button>
+        <button class="btn-chip btn-chip-orange" data-sim="gesture_right" type="button">✋ 舉右手</button>
+        <button class="btn-chip btn-chip-gold" data-sim="gesture_undo" type="button">✋ 手勢復原</button>
+        <button id="btnAutoDemo" class="btn-chip btn-chip-toggle" type="button">▶ 自動演示</button>
+      </div>
+
+      <div class="source-toolbar" id="toolbarCamera" hidden>
+        <button id="btnCameraToggle" class="btn-primary-sm" type="button">啟動攝影機</button>
+        <button id="btnFlipCamera" class="btn-chip" type="button">切換前後鏡頭（後置）</button>
+        <button id="btnRecalBgCam" class="btn-chip" type="button">重設手勢背景</button>
+        <span class="toolbar-hint" id="cameraStatusText">尚未開啟相機</span>
+      </div>
+
+      <div class="source-toolbar" id="toolbarVideo" hidden>
+        <label class="btn-primary-sm file-upload-label" for="videoFileInput">選擇 MP4 / WebM 影片</label>
+        <input id="videoFileInput" type="file" accept="video/mp4,video/webm,video/*" hidden />
+        <button id="btnVideoPlayPause" class="btn-chip" type="button" disabled>播放 / 暫停</button>
+        <button id="btnVideoRestart" class="btn-chip" type="button" disabled>重頭播放</button>
+        <span class="toolbar-hint" id="videoStatusText">支援本地比賽影片即時分析</span>
+      </div>
+
+      <!-- Shared Calibration & Eyedropper Bar -->
+      <div class="calibration-bar">
+        <button id="btnEyedropper" class="btn-chip" type="button">
+          <span class="swatch" id="colorSwatch"></span>
+          <span>吸管取色</span>
+        </button>
+        <button id="btnLockQuad" class="btn-chip" type="button">🔓 拖曳校準球場 4 角</button>
+        <button id="btnResetQuad" class="btn-chip" type="button">重設球場框</button>
+        <button id="btnRecalBg" class="btn-chip" type="button">重設手勢背景</button>
+        <button id="btnShowMask" class="btn-chip" type="button">顯示追蹤遮罩</button>
+      </div>
+    </section>
+
+    <!-- Bottom Two-Column Control Panels -->
+    <div class="controls-grid">
+      <!-- Panel 1: Vision & Gesture Parameters -->
+      <section class="control-card" aria-label="影像與手勢辨識設定">
+        <h2 class="card-title">影像辨識與手勢參數</h2>
+
+        <div class="setting-row">
+          <label class="setting-label">偵測觸發模式</label>
+          <div class="segmented-mini">
+            <button id="btnActionAuto" class="seg-mini active" type="button">自動計分（附復原）</button>
+            <button id="btnActionConfirm" class="seg-mini" type="button">彈出確認條</button>
+          </div>
+        </div>
+
+        <div class="toggle-grid">
+          <label class="switch-item">
+            <input id="chkBallTrack" type="checkbox" checked />
+            <span>球路與落點追蹤（IN/OUT/兩跳）</span>
+          </label>
+          <label class="switch-item">
+            <input id="chkGesture" type="checkbox" checked />
+            <span>舉手手勢區域辨識（左上/右上/正上）</span>
+          </label>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-row">
+            <label for="sliderHue">球體色相 Hue 中心</label>
+            <span class="slider-val" id="valHue">72°</span>
+          </div>
+          <input id="sliderHue" type="range" min="0" max="360" step="1" value="72" class="hue-slider" />
+
+          <div class="slider-row">
+            <label for="sliderHueTol">色相容許範圍 (±)</label>
+            <span class="slider-val" id="valHueTol">±24°</span>
+          </div>
+          <input id="sliderHueTol" type="range" min="8" max="50" step="1" value="24" />
+
+          <div class="slider-row">
+            <label for="sliderMotion">動態遮罩門檻（排除靜止物體）</label>
+            <span class="slider-val" id="valMotion">18</span>
+          </div>
+          <input id="sliderMotion" type="range" min="6" max="50" step="1" value="18" />
+
+          <div class="slider-row">
+            <label for="sliderNetOffset">球場中線微調</label>
+            <span class="slider-val" id="valNetOffset">0%</span>
+          </div>
+          <input id="sliderNetOffset" type="range" min="-15" max="15" step="1" value="0" />
+
+          <div class="slider-row">
+            <label for="sliderGestureHold">舉手長按觸發時間</label>
+            <span class="slider-val" id="valGestureHold">1.1 秒</span>
+          </div>
+          <input id="sliderGestureHold" type="range" min="0.5" max="2.5" step="0.1" value="1.1" />
+
+          <div class="slider-row">
+            <label for="sliderGestureCooldown">防誤觸冷卻鎖定時間</label>
+            <span class="slider-val" id="valGestureCooldown">2.5 秒</span>
+          </div>
+          <input id="sliderGestureCooldown" type="range" min="1.0" max="5.0" step="0.1" value="2.5" />
+        </div>
+      </section>
+
+      <!-- Panel 2: Match Rules & Event Log -->
+      <section class="control-card" aria-label="比賽規則與事件紀錄">
+        <h2 class="card-title">官方計分規則與事件紀錄</h2>
+
+        <div class="setting-row">
+          <label class="setting-label">賽制模式</label>
+          <div class="segmented-mini">
+            <button id="btnModeDoubles" class="seg-mini active" type="button">雙打（0-0-2 開局）</button>
+            <button id="btnModeSingles" class="seg-mini" type="button">單打（0-0 開局）</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <label class="setting-label">目標分數</label>
+          <div class="segmented-mini">
+            <button class="seg-mini active" data-target="11" type="button">11 分</button>
+            <button class="seg-mini" data-target="15" type="button">15 分</button>
+            <button class="seg-mini" data-target="21" type="button">21 分</button>
+          </div>
+        </div>
+
+        <div class="toggle-grid">
+          <label class="switch-item">
+            <input id="chkWinByTwo" type="checkbox" checked />
+            <span>領先 2 分獲勝（Win by 2）</span>
+          </label>
+        </div>
+
+        <div class="log-section">
+          <div class="log-header">
+            <span>即時裁判紀錄</span>
+            <span class="log-count" id="logCount">1 筆</span>
+          </div>
+          <ul class="event-log" id="eventLog"></ul>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Full-Screen High-Contrast LED Mode Overlay -->
+  <div id="ledOverlay" class="led-overlay" hidden role="dialog" aria-label="LED 大螢幕高對比計分板">
+    <div class="led-topbar">
+      <div class="led-callout-wrap">
+        <span class="led-mode-tag" id="ledModeTag">雙打 · 11分</span>
+        <span class="led-callout" id="ledCallout">0-0-2</span>
+        <span class="led-court-tag" id="ledCourtTag">右發球區 · 偶數</span>
+      </div>
+      <div class="led-banner" id="ledStatusBanner" hidden></div>
+      <button id="btnExitLed" class="led-exit-btn" type="button">✕ 離開 LED</button>
+    </div>
+
+    <div class="led-boards">
+      <div class="led-side led-left" id="ledLeftPanel">
+        <div class="led-team-head">
+          <span class="led-team-name" id="ledLeftName">藍隊</span>
+          <span class="led-serve-pill" id="ledLeftServe" hidden>● 發球 #2</span>
+        </div>
+        <div class="led-digits" id="ledLeftScore">0</div>
+      </div>
+
+      <div class="led-divider"></div>
+
+      <div class="led-side led-right" id="ledRightPanel">
+        <div class="led-team-head">
+          <span class="led-team-name" id="ledRightName">橘隊</span>
+          <span class="led-serve-pill" id="ledRightServe" hidden>● 發球 #1</span>
+        </div>
+        <div class="led-digits" id="ledRightScore">0</div>
+      </div>
+    </div>
+
+    <div class="led-controls">
+      <button id="btnLedLeftWin" class="led-action-btn led-btn-left" type="button">左方贏球</button>
+      <button id="btnLedUndo" class="led-action-btn led-btn-neutral" type="button">↶ 復原</button>
+      <button id="btnLedSwap" class="led-action-btn led-btn-neutral" type="button">⇄ 換場</button>
+      <button id="btnLedRightWin" class="led-action-btn led-btn-right" type="button">右方贏球</button>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

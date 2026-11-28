@@ -1,0 +1,33 @@
+{
+  "name": "PickleVision 匹克球影像辨識自動計分電子板",
+  "short_name": "PickleVision",
+  "description": "純瀏覽器即時影像辨識匹克球自動計分電子板，支援官方雙打/單打規則、球路落點追蹤、舉手手勢計分與高對比 LED 模式。",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b121c",
+  "theme_color": "#0b121c",
+  "lang": "zh-Hant",
+  "categories": ["sports", "utilities"],
+  "icons": [
+    {
+      "src": "./assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

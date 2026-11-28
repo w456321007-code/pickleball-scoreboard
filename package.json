@@ -1,0 +1,10 @@
+{
+  "name": "pickleball-scoreboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "PickleVision 匹克球影像辨識自動計分電子板（純靜態網頁，零建置依賴）",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}
