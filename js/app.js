@@ -10,7 +10,7 @@ import { AudioFeedback } from './audio-feedback.js';
 import { VisionEngine } from './vision-engine.js';
 import { CourtSimulator } from './simulator.js';
 import { renderQRCodeToCanvas } from './qrcode.js';
-import { MultiCamSync, normalizeRoomCode, roleDisplayName } from './multi-cam-sync.js';
+import { MultiCamSync, normalizeRoomCode, roleDisplayName, isCameraRole } from './multi-cam-sync.js';
 import { MatchmakerEngine } from './matchmaker.js';
 
 const STORAGE_KEY = 'picklevision_prefs_v1';
@@ -46,14 +46,40 @@ class PickleVisionApp {
       this.vision.setInnerLines(this.prefs.innerLines);
     }
 
+    // Dedicated overlay/calibration model for the currently inspected remote camera on Host
+    this.remoteVision = new VisionEngine();
+
     this.simulator = new CourtSimulator(640, 360);
     this.simulator.setCoverageMode(this.vision.config.coverageMode || 'full');
 
-    // Multi-Phone Sync Hub
+    // Multi-Phone & Remote Wireless Camera Sync Hub
     this.lastRemoteSnap = null;
+    this.remotePeersState = new Map(); // peerId -> camState
+    this.remotePeerFrames = new Map(); // peerId -> { img, width, height, ballPos, ballDetected, fps, capturedAt }
+    this.activeRemotePeerId = null;
+    this.desiredRemoteFps = 3;
+    this._remoteLeaseTimer = null;
+    this._lastRemoteQuadPushAt = 0;
+
+    // Camera-Node-side preview streaming & OLED power-save standby state
+    this.powerSaveMode = false;
+    this.remotePreviewFps = 0;
+    this.remotePreviewLeaseUntil = 0;
+    this.remotePreviewTargetPeerId = null;
+    this._lastRemoteFrameSentAt = 0;
+    this._lastCamStateSentAt = 0;
+    this._lastStandbyHudUpdate = 0;
+    this._lastStandbyTapAt = 0;
+    this.remoteTxCanvas = document.createElement('canvas');
+    this.remoteTxCtx = this.remoteTxCanvas.getContext('2d');
+
     this.sync = new MultiCamSync({
       onStatusChange: (status) => {
-        if (status.role === 'standalone') this.lastRemoteSnap = null;
+        if (status.role === 'standalone') {
+          this.lastRemoteSnap = null;
+          this._clearRemoteHostState();
+          if (this.powerSaveMode) this._setPowerSaveStandby(false, false);
+        }
         this._renderSyncStatus(status);
       },
       onRemoteVisionEvent: (ev, meta) => this._handleRemoteVisionEvent(ev, meta),
@@ -62,10 +88,13 @@ class PickleVisionApp {
         this._renderScoreboard(snap, true);
       },
       onHostStateRequest: () => this.engine.getSnapshot(),
+      onRemoteCommand: (cmd, meta) => this._handleRemoteCommand(cmd, meta),
+      onRemoteCameraState: (state, meta) => this._handleRemoteCameraState(state, meta),
+      onRemoteCameraFrame: (frame, meta) => this._handleRemoteCameraFrame(frame, meta),
     });
 
     // App runtime state
-    this.sourceMode = 'sim'; // 'sim' | 'camera' | 'video'
+    this.sourceMode = 'sim'; // 'sim' | 'camera' | 'video' | 'remote'
     this.actionMode = this.prefs.actionMode || 'auto'; // 'auto' | 'confirm'
     this.borderlineConfirm = this.prefs.borderlineConfirm !== false;
     this.autoLandscape = this.prefs.autoLandscape !== false;
@@ -75,7 +104,9 @@ class PickleVisionApp {
     this.facingMode = 'environment'; // 'environment' | 'user'
     this.selectedCameraDeviceId = null;
     this.ultraWideDeviceId = null;
+    this.availableLenses = [];
     this.cameraZoomRange = null;
+    this.currentCameraZoom = null;
     this._orientReloadTimer = null;
     this.cameraStream = null;
     this.videoObjectUrl = null;
@@ -88,9 +119,9 @@ class PickleVisionApp {
     this.confirmTimeout = null;
     this.toastTimeout = null;
 
-    // Multi-cam modal state
-    this.hostQrRole = 'left_half';
-    this.joinSelectedRole = 'left_half';
+    // Multi-cam modal state (default to single full-court wireless camera for old-phone setup)
+    this.hostQrRole = 'full';
+    this.joinSelectedRole = 'full';
     this.qrScanStream = null;
     this.qrScanTimer = null;
 
@@ -175,6 +206,8 @@ class PickleVisionApp {
       syncStrip: $('syncStrip'),
       syncRolePill: $('syncRolePill'),
       syncSummaryText: $('syncSummaryText'),
+      btnSyncOpenRemote: $('btnSyncOpenRemote'),
+      btnSyncStandby: $('btnSyncStandby'),
       btnSyncShowQr: $('btnSyncShowQr'),
       btnSyncLeaveBar: $('btnSyncLeaveBar'),
 
@@ -227,6 +260,7 @@ class PickleVisionApp {
       btnHudLockQuad: $('btnHudLockQuad'),
       btnExitTheater: $('btnExitTheater'),
       sourceTabs: Array.from(document.querySelectorAll('.seg-tab[data-source]')),
+      remoteTabCount: $('remoteTabCount'),
       coverageButtons: Array.from(document.querySelectorAll('[data-coverage]')),
       telemetryFps: $('telemetryFps'),
       telemetryBall: $('telemetryBall'),
@@ -250,6 +284,7 @@ class PickleVisionApp {
       toolbarSim: $('toolbarSim'),
       toolbarCamera: $('toolbarCamera'),
       toolbarVideo: $('toolbarVideo'),
+      toolbarRemote: $('toolbarRemote'),
       simButtons: Array.from(document.querySelectorAll('[data-sim]')),
       btnAutoDemo: $('btnAutoDemo'),
       btnCameraToggle: $('btnCameraToggle'),
@@ -266,6 +301,21 @@ class PickleVisionApp {
       btnVideoRestart: $('btnVideoRestart'),
       videoStatusText: $('videoStatusText'),
 
+      // Remote Camera Toolbar
+      selectRemotePeer: $('selectRemotePeer'),
+      remoteFpsButtons: Array.from(document.querySelectorAll('[data-remote-fps]')),
+      btnRemoteSnap: $('btnRemoteSnap'),
+      btnRemoteCamToggle: $('btnRemoteCamToggle'),
+      btnRemoteFlipCam: $('btnRemoteFlipCam'),
+      btnRemoteUltraWide: $('btnRemoteUltraWide'),
+      selectRemoteLens: $('selectRemoteLens'),
+      remoteZoomWrap: $('remoteZoomWrap'),
+      sliderRemoteZoom: $('sliderRemoteZoom'),
+      valRemoteZoom: $('valRemoteZoom'),
+      btnRemotePowerSave: $('btnRemotePowerSave'),
+      btnRemoteToggleSim: $('btnRemoteToggleSim'),
+      remoteStatusText: $('remoteStatusText'),
+
       // Calibration & Snapshots
       btnEyedropper: $('btnEyedropper'),
       colorSwatch: $('colorSwatch'),
@@ -281,6 +331,8 @@ class PickleVisionApp {
       btnClearSnapshots: $('btnClearSnapshots'),
 
       // Vision settings
+      remoteSettingsBanner: $('remoteSettingsBanner'),
+      remoteSettingsTargetName: $('remoteSettingsTargetName'),
       btnActionAuto: $('btnActionAuto'),
       btnActionConfirm: $('btnActionConfirm'),
       chkBallTrack: $('chkBallTrack'),
@@ -363,6 +415,13 @@ class PickleVisionApp {
       btnLedUndo: $('btnLedUndo'),
       btnLedSwap: $('btnLedSwap'),
 
+      // OLED Camera Standby Overlay
+      cameraStandbyOverlay: $('cameraStandbyOverlay'),
+      standbyRoleText: $('standbyRoleText'),
+      standbyScoreText: $('standbyScoreText'),
+      standbyMetaText: $('standbyMetaText'),
+      btnExitStandby: $('btnExitStandby'),
+
       // Multi-Cam Modal
       multiCamModal: $('multiCamModal'),
       btnCloseMultiCam: $('btnCloseMultiCam'),
@@ -374,15 +433,18 @@ class PickleVisionApp {
       btnStartHost: $('btnStartHost'),
       btnStopHost: $('btnStopHost'),
       hostQrArea: $('hostQrArea'),
+      btnQrRoleFull: $('btnQrRoleFull'),
       btnQrRoleLeft: $('btnQrRoleLeft'),
       btnQrRoleRight: $('btnQrRoleRight'),
       qrCanvas: $('qrCanvas'),
       qrHintText: $('qrHintText'),
       btnCopyInvite: $('btnCopyInvite'),
+      btnOpenTestFull: $('btnOpenTestFull'),
       btnOpenTestLeft: $('btnOpenTestLeft'),
       btnOpenTestRight: $('btnOpenTestRight'),
       hostPeerCount: $('hostPeerCount'),
       hostPeerList: $('hostPeerList'),
+      btnJoinRoleFull: $('btnJoinRoleFull'),
       btnJoinRoleLeft: $('btnJoinRoleLeft'),
       btnJoinRoleRight: $('btnJoinRoleRight'),
       inputJoinCode: $('inputJoinCode'),
@@ -457,6 +519,11 @@ class PickleVisionApp {
     });
     this.el.btnQuickNextMatch.addEventListener('click', () => this._quickNextMatchedGame());
     this.el.btnMultiCam.addEventListener('click', () => this._openMultiCamModal());
+    this.el.btnSyncOpenRemote.addEventListener('click', () => {
+      this._setSourceMode('remote');
+      this.el.visionStagePanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    this.el.btnSyncStandby.addEventListener('click', () => this._setPowerSaveStandby(true));
     this.el.btnSyncShowQr.addEventListener('click', () => this._openMultiCamModal());
     this.el.btnSyncLeaveBar.addEventListener('click', () => this.sync.leave());
 
@@ -530,7 +597,21 @@ class PickleVisionApp {
 
     // Split-Court Coverage Mode buttons
     for (const btn of this.el.coverageButtons) {
-      btn.addEventListener('click', () => this._setCoverageMode(btn.dataset.coverage, true));
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.coverage;
+        if (this._isRemoteControlActive()) {
+          this.remoteVision.setCoverageMode(mode, true);
+          this._syncControlsFromState();
+          this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+            action: 'set_coverage',
+            coverageMode: mode,
+            resetQuad: true,
+          });
+          this._showToast('已遠端切換鏡頭偵測範圍', false);
+        } else {
+          this._setCoverageMode(mode, true);
+        }
+      });
     }
 
     // Simulator scenario triggers
@@ -562,6 +643,14 @@ class PickleVisionApp {
     this.el.btnPlaceholderAction.addEventListener('click', () => {
       if (this.sourceMode === 'camera') this._startCamera();
       else if (this.sourceMode === 'video') this.el.videoFileInput.click();
+      else if (this.sourceMode === 'remote') {
+        if (this._isRemoteControlActive()) {
+          this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'camera_control', op: 'start' });
+          this._requestRemotePreview(true);
+        } else {
+          this._openMultiCamModal();
+        }
+      }
     });
 
     // Video upload controls
@@ -587,7 +676,7 @@ class PickleVisionApp {
       this.vision.resetBackgroundModel();
     });
 
-    // Calibration & Eyedropper
+    // Calibration & Eyedropper (works locally OR remotely on selected wireless camera!)
     this.el.btnEyedropper.addEventListener('click', () => {
       this.eyedropperMode = !this.eyedropperMode;
       this.el.btnEyedropper.classList.toggle('active', this.eyedropperMode);
@@ -597,10 +686,19 @@ class PickleVisionApp {
       this._setEditInnerLines(!this.editInnerLines, true);
     });
     this.el.btnResetInnerLines.addEventListener('click', () => {
+      if (this._isRemoteControlActive()) {
+        this.remoteVision.resetInnerLines();
+        this.el.sliderNetOffset.value = '0';
+        this.el.valNetOffset.textContent = '0%';
+        this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'reset_inner_lines' });
+        this._showToast('已遠端還原標準內線比例', false);
+        return;
+      }
       this.vision.resetInnerLines();
       this.el.sliderNetOffset.value = '0';
       this.el.valNetOffset.textContent = '0%';
       this._savePrefs();
+      this._broadcastLocalCameraState();
       this._showToast('已還原標準內線比例（廚房線 7/22、發球中線 50%）', false);
     });
     this.el.chkServiceHighlight.addEventListener('change', (e) => {
@@ -617,15 +715,26 @@ class PickleVisionApp {
       }
     });
     this.el.btnResetQuad.addEventListener('click', () => {
+      if (this._isRemoteControlActive()) {
+        this.remoteVision.resetCourtQuad();
+        this.el.sliderNetOffset.value = '0';
+        this.el.valNetOffset.textContent = '0%';
+        this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'reset_quad' });
+        this._showToast('已遠端重設球場 4 角框', false);
+        return;
+      }
       this.vision.resetCourtQuad();
       this.el.sliderNetOffset.value = '0';
       this.el.valNetOffset.textContent = '0%';
       this._savePrefs();
+      this._broadcastLocalCameraState();
     });
     this.el.btnRecalBg.addEventListener('click', () => this._recalibrateBackground());
     this.el.btnShowMask.addEventListener('click', () => {
-      this.vision.config.showMask = !this.vision.config.showMask;
-      this.el.btnShowMask.classList.toggle('active', this.vision.config.showMask);
+      const target = this._getActiveVision();
+      const next = !target.config.showMask;
+      this._applyVisionConfigPatch({ showMask: next });
+      this.el.btnShowMask.classList.toggle('active', next);
     });
 
     // Snapshots clear & modal close
@@ -657,26 +766,24 @@ class PickleVisionApp {
       this.engine.undo({ source: 'manual' });
     });
 
-    // Vision parameter controls
+    // Vision parameter controls (auto-route to remote camera when viewing Remote Camera tab)
     this.el.btnActionAuto.addEventListener('click', () => this._setActionMode('auto'));
     this.el.btnActionConfirm.addEventListener('click', () => this._setActionMode('confirm'));
 
     this.el.chkBallTrack.addEventListener('change', (e) => {
-      this.vision.updateConfig({ ballTrackingEnabled: e.target.checked });
-      this._savePrefs();
+      this._applyVisionConfigPatch({ ballTrackingEnabled: e.target.checked });
     });
     this.el.chkGesture.addEventListener('change', (e) => {
-      this.vision.updateConfig({ gestureEnabled: e.target.checked });
-      if (e.target.checked) this.vision.resetBackgroundModel();
-      this._savePrefs();
+      this._applyVisionConfigPatch({ gestureEnabled: e.target.checked });
+      if (e.target.checked && !this._isRemoteControlActive()) {
+        this.vision.resetBackgroundModel();
+      }
     });
     this.el.chkHighResRoi.addEventListener('change', (e) => {
-      this.vision.updateConfig({ highResRoiEnabled: e.target.checked });
-      this._savePrefs();
+      this._applyVisionConfigPatch({ highResRoiEnabled: e.target.checked });
     });
     this.el.chkPaddleFilter.addEventListener('change', (e) => {
-      this.vision.updateConfig({ paddleHitFilterEnabled: e.target.checked });
-      this._savePrefs();
+      this._applyVisionConfigPatch({ paddleHitFilterEnabled: e.target.checked });
     });
     this.el.chkBorderlineConfirm.addEventListener('change', (e) => {
       this.borderlineConfirm = e.target.checked;
@@ -685,45 +792,39 @@ class PickleVisionApp {
 
     this.el.sliderHue.addEventListener('input', (e) => {
       const v = Number(e.target.value);
-      this.vision.updateConfig({ hueCenter: v });
+      this._applyVisionConfigPatch({ hueCenter: v });
       this.el.valHue.textContent = `${v}°`;
       this.el.colorSwatch.style.background = `hsl(${v}, 88%, 55%)`;
-      this._savePrefs();
     });
 
     this.el.sliderHueTol.addEventListener('input', (e) => {
       const v = Number(e.target.value);
-      this.vision.updateConfig({ hueTolerance: v });
+      this._applyVisionConfigPatch({ hueTolerance: v });
       this.el.valHueTol.textContent = `±${v}°`;
-      this._savePrefs();
     });
 
     this.el.sliderMotion.addEventListener('input', (e) => {
       const v = Number(e.target.value);
-      this.vision.updateConfig({ motionThreshold: v });
+      this._applyVisionConfigPatch({ motionThreshold: v });
       this.el.valMotion.textContent = `${v}`;
-      this._savePrefs();
     });
 
     this.el.sliderNetOffset.addEventListener('input', (e) => {
       const pct = Number(e.target.value);
-      this.vision.updateConfig({ netOffset: pct / 100 });
+      this._applyVisionConfigPatch({ netOffset: pct / 100 });
       this.el.valNetOffset.textContent = `${pct > 0 ? '+' : ''}${pct}%`;
-      this._savePrefs();
     });
 
     this.el.sliderGestureHold.addEventListener('input', (e) => {
       const sec = Number(e.target.value);
-      this.vision.updateConfig({ gestureHoldSec: sec });
+      this._applyVisionConfigPatch({ gestureHoldSec: sec });
       this.el.valGestureHold.textContent = `${sec.toFixed(1)} 秒`;
-      this._savePrefs();
     });
 
     this.el.sliderGestureCooldown.addEventListener('input', (e) => {
       const sec = Number(e.target.value);
-      this.vision.updateConfig({ gestureCooldownSec: sec });
+      this._applyVisionConfigPatch({ gestureCooldownSec: sec });
       this.el.valGestureCooldown.textContent = `${sec.toFixed(1)} 秒`;
-      this._savePrefs();
     });
 
     // Rules controls
@@ -768,7 +869,13 @@ class PickleVisionApp {
     this.el.btnHudUndo.addEventListener('click', () => this.engine.undo());
     this.el.btnHudEditInner.addEventListener('click', () => this.el.btnEditInnerLines.click());
     this.el.btnHudLockQuad.addEventListener('click', () => this.el.btnLockQuad.click());
-    this.el.btnHudUltraWide.addEventListener('click', () => this._activateUltraWide());
+    this.el.btnHudUltraWide.addEventListener('click', () => {
+      if (this._isRemoteControlActive()) {
+        this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'camera_control', op: 'ultrawide' });
+      } else {
+        this._activateUltraWide();
+      }
+    });
     this.el.btnUltraWide.addEventListener('click', () => this._activateUltraWide());
 
     this.el.selectCameraLens.addEventListener('change', (e) => {
@@ -806,10 +913,15 @@ class PickleVisionApp {
     // Multi-Cam Modal Events
     this._bindMultiCamModalEvents();
 
+    // Remote Camera Toolbar & OLED Standby Overlay Events
+    this._bindRemoteCameraEvents();
+    this._bindStandbyEvents();
+
     // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
       if (e.key === 'Escape') {
+        if (this.powerSaveMode) this._setPowerSaveStandby(false);
         if (this.theaterMode) this._exitTheaterMode(true);
         if (!this.el.ledOverlay.hidden) this._exitLedMode();
         if (!this.el.multiCamModal.hidden) this._closeMultiCamModal();
@@ -837,36 +949,37 @@ class PickleVisionApp {
       this.el.btnStartHost.hidden = true;
       this.el.btnStopHost.hidden = false;
       this._renderHostQr();
-      this._showToast(`已建立多機房間 ${code}，請副手機掃碼加入`, false);
+      this._showToast(`已建立主控房間 ${code}，請用舊手機掃碼當無線鏡頭`, false);
     });
 
     this.el.btnStopHost.addEventListener('click', () => {
       this.sync.leave();
     });
 
-    this.el.btnQrRoleLeft.addEventListener('click', () => {
-      this.hostQrRole = 'left_half';
-      this.el.btnQrRoleLeft.classList.add('active');
-      this.el.btnQrRoleRight.classList.remove('active');
+    const setHostQrRole = (role) => {
+      this.hostQrRole = role;
+      this.el.btnQrRoleFull.classList.toggle('active', role === 'full');
+      this.el.btnQrRoleLeft.classList.toggle('active', role === 'left_half');
+      this.el.btnQrRoleRight.classList.toggle('active', role === 'right_half');
       this._renderHostQr();
-    });
-    this.el.btnQrRoleRight.addEventListener('click', () => {
-      this.hostQrRole = 'right_half';
-      this.el.btnQrRoleRight.classList.add('active');
-      this.el.btnQrRoleLeft.classList.remove('active');
-      this._renderHostQr();
-    });
+    };
+    this.el.btnQrRoleFull.addEventListener('click', () => setHostQrRole('full'));
+    this.el.btnQrRoleLeft.addEventListener('click', () => setHostQrRole('left_half'));
+    this.el.btnQrRoleRight.addEventListener('click', () => setHostQrRole('right_half'));
 
     this.el.btnCopyInvite.addEventListener('click', async () => {
       const url = this._buildInviteUrl(this.sync.roomCode, this.hostQrRole);
       try {
         await navigator.clipboard.writeText(url);
-        this._showToast('已複製連線網址，可傳給場邊另一支手機開啟', false);
+        this._showToast('已複製連線網址，可傳給場邊舊手機開啟', false);
       } catch {
         this._showToast(`連線代碼：${this.sync.roomCode}`, false);
       }
     });
 
+    this.el.btnOpenTestFull.addEventListener('click', () => {
+      window.open(this._buildInviteUrl(this.sync.roomCode, 'full'), '_blank', 'noopener');
+    });
     this.el.btnOpenTestLeft.addEventListener('click', () => {
       window.open(this._buildInviteUrl(this.sync.roomCode, 'left_half'), '_blank', 'noopener');
     });
@@ -875,16 +988,15 @@ class PickleVisionApp {
     });
 
     // Join tab
-    this.el.btnJoinRoleLeft.addEventListener('click', () => {
-      this.joinSelectedRole = 'left_half';
-      this.el.btnJoinRoleLeft.classList.add('active');
-      this.el.btnJoinRoleRight.classList.remove('active');
-    });
-    this.el.btnJoinRoleRight.addEventListener('click', () => {
-      this.joinSelectedRole = 'right_half';
-      this.el.btnJoinRoleRight.classList.add('active');
-      this.el.btnJoinRoleLeft.classList.remove('active');
-    });
+    const setJoinRole = (role) => {
+      this.joinSelectedRole = role;
+      this.el.btnJoinRoleFull.classList.toggle('active', role === 'full');
+      this.el.btnJoinRoleLeft.classList.toggle('active', role === 'left_half');
+      this.el.btnJoinRoleRight.classList.toggle('active', role === 'right_half');
+    };
+    this.el.btnJoinRoleFull.addEventListener('click', () => setJoinRole('full'));
+    this.el.btnJoinRoleLeft.addEventListener('click', () => setJoinRole('left_half'));
+    this.el.btnJoinRoleRight.addEventListener('click', () => setJoinRole('right_half'));
 
     this.el.btnJoinRoom.addEventListener('click', () => {
       const code = normalizeRoomCode(this.el.inputJoinCode.value);
@@ -904,24 +1016,32 @@ class PickleVisionApp {
     const params = new URLSearchParams(window.location.search);
     const room = normalizeRoomCode(params.get('room'));
     const role = params.get('role');
-    if (room.length >= 4 && (role === 'left_half' || role === 'right_half')) {
+    if (room.length >= 4 && isCameraRole(role)) {
       this._joinAsCameraNode(room, role, true);
     }
   }
 
   _joinAsCameraNode(roomCode, role, fromQrLink = false) {
     this._stopInAppQrScanner();
-    this.sync.joinAsCamera(roomCode, role);
-    this._setCoverageMode(role, true);
+    const validRole = isCameraRole(role) ? role : 'full';
+    this.sync.joinAsCamera(roomCode, validRole);
+    this._setCoverageMode(validRole, true);
     this._closeMultiCamModal();
 
-    const label = role === 'left_half' ? '左半場鏡頭' : '右半場鏡頭';
-    this._showToast(`已以「${label}」加入房間 ${roomCode}，偵測事件將即時回傳主控台`, false);
+    const label = roleDisplayName(validRole);
+    this._showToast(`已以「${label}」加入房間 ${roomCode}，主控手機可遠端看畫面與校準`, false);
 
     if (fromQrLink) {
-      // Switch to Camera tab if user opened from a phone QR scan, while keeping simulator 1-tap away
+      // Switch to Camera tab when opened from QR scan & attempt camera + wake lock
       this._setSourceMode('camera');
+      this._startCamera().catch(() => {});
+      if ('wakeLock' in navigator && !this.wakeLockDesired) {
+        this.wakeLockDesired = true;
+        this._acquireWakeLock();
+      }
     }
+
+    setTimeout(() => this._broadcastLocalCameraState(), 350);
   }
 
   _buildInviteUrl(roomCode, role) {
@@ -937,13 +1057,13 @@ class PickleVisionApp {
       lightColor: '#ffffff',
       quietZone: 4,
     });
-    const roleName = this.hostQrRole === 'left_half' ? '左半場鏡頭' : '右半場鏡頭';
-    this.el.qrHintText.innerHTML = `用另一支手機的「原生相機」掃描此 QR Code，即自動以<strong>${roleName}</strong>連線！`;
+    const roleName = roleDisplayName(this.hostQrRole);
+    this.el.qrHintText.innerHTML = `用舊手機的「原生相機」掃描此 QR Code，即自動以<strong>${roleName}</strong>連線，並在主力手機遠端控鏡與校準！`;
   }
 
   _openMultiCamModal() {
     this.el.multiCamModal.hidden = false;
-    if (this.sync.role === 'left_half' || this.sync.role === 'right_half') {
+    if (this.sync.isCameraNode) {
       this._switchMultiCamTab('join');
     } else {
       this._switchMultiCamTab('host');
@@ -1033,12 +1153,42 @@ class PickleVisionApp {
 
   _renderSyncStatus(status) {
     const active = status.role !== 'standalone';
-    const count = status.peers.length;
+    const isHost = status.role === 'host';
+    const isNode = isCameraRole(status.role);
+    const camPeers = isHost ? status.peers.filter((p) => isCameraRole(p.role)) : [];
+    const count = isHost ? camPeers.length : status.peers.length;
+
+    // Prune disconnected remote peer caches on Host
+    if (isHost) {
+      const liveIds = new Set(camPeers.map((p) => p.id));
+      for (const id of Array.from(this.remotePeersState.keys())) {
+        if (!liveIds.has(id)) {
+          this.remotePeersState.delete(id);
+          this.remotePeerFrames.delete(id);
+        }
+      }
+      if (this.activeRemotePeerId && !liveIds.has(this.activeRemotePeerId)) {
+        this.activeRemotePeerId = camPeers[0]?.id || null;
+        if (this.sourceMode === 'remote') {
+          this._selectRemotePeer(this.activeRemotePeerId);
+        }
+      } else if (!this.activeRemotePeerId && camPeers.length > 0) {
+        this.activeRemotePeerId = camPeers[0].id;
+        if (this.sourceMode === 'remote') {
+          this._selectRemotePeer(this.activeRemotePeerId);
+        } else {
+          this._showToast(`📡 ${camPeers[0].roleLabel}已連線！點「📡 遠端鏡頭」即可看畫面與遠端校準`, false);
+        }
+      }
+    }
+
+    this.el.remoteTabCount.hidden = camPeers.length === 0;
+    this.el.remoteTabCount.textContent = String(camPeers.length);
 
     this.el.btnMultiCam.classList.toggle('active', active);
     this.el.multiCamBtnText.textContent = active
-      ? status.role === 'host'
-        ? `主控 (${count} 鏡頭)`
+      ? isHost
+        ? `主控 (${camPeers.length} 鏡頭)`
         : `${status.roleLabel}`
       : '多機掃碼';
 
@@ -1052,15 +1202,16 @@ class PickleVisionApp {
         idle: '待命',
       };
       const connText = connMap[status.connectionState] || status.connectionState;
-      this.el.syncSummaryText.textContent =
-        status.role === 'host'
-          ? `房間 ${status.roomCode} · ${connText} · 已串連 ${count} 台副鏡頭`
-          : `房間 ${status.roomCode} · ${connText} · 偵測事件自動回傳主控台`;
-      this.el.btnSyncShowQr.hidden = status.role !== 'host';
+      this.el.syncSummaryText.textContent = isHost
+        ? `房間 ${status.roomCode} · ${connText} · 已串連 ${camPeers.length} 台無線鏡頭`
+        : `房間 ${status.roomCode} · ${connText} · 支援主控手機遠端校準與操控`;
+      this.el.btnSyncShowQr.hidden = !isHost;
+      this.el.btnSyncOpenRemote.hidden = !(isHost && camPeers.length > 0);
+      this.el.btnSyncStandby.hidden = !isNode;
     }
 
     // Update modal UI
-    if (status.role === 'host') {
+    if (isHost) {
       this.el.hostRoomCode.textContent = status.roomCode;
       this.el.hostQrArea.hidden = false;
       this.el.btnStartHost.hidden = true;
@@ -1072,23 +1223,794 @@ class PickleVisionApp {
       this.el.btnStopHost.hidden = true;
     }
 
-    this.el.hostPeerCount.textContent = `${count} 台`;
-    if (count === 0) {
-      this.el.hostPeerList.innerHTML = '<li class="peer-empty">尚未有副鏡頭連線</li>';
+    this.el.hostPeerCount.textContent = `${camPeers.length} 台`;
+    if (camPeers.length === 0) {
+      this.el.hostPeerList.innerHTML = '<li class="peer-empty">尚未有無線鏡頭連線</li>';
     } else {
-      this.el.hostPeerList.innerHTML = status.peers
+      this.el.hostPeerList.innerHTML = camPeers
         .map((p) => {
           const rtt = p.rttMs ? ` · ${p.rttMs}ms` : '';
-          return `<li><span><strong>${this._escapeHtml(p.roleLabel)}</strong></span><span class="peer-badge">${this._escapeHtml(p.transport)}${rtt}</span></li>`;
+          const st = this.remotePeersState.get(p.id) || p.camState;
+          let detail = '等待狀態回報';
+          if (st) {
+            const srcLabel =
+              st.sourceMode === 'camera'
+                ? st.cameraActive
+                  ? `實鏡 ${st.videoWidth || '?'}×${st.videoHeight || '?'}`
+                  : '相機待機'
+                : st.sourceMode === 'sim'
+                  ? '模擬畫面'
+                  : '影片模式';
+            const fpsTag = st.stats?.fps ? ` · ${st.stats.fps} FPS` : '';
+            const sleepTag = st.powerSaveMode ? ' · 🔋黑屏省電' : '';
+            detail = `${srcLabel}${fpsTag}${sleepTag}`;
+          }
+          return `
+            <li>
+              <div class="peer-item-main">
+                <strong>${this._escapeHtml(p.roleLabel)}</strong>
+                <span class="peer-meta-line">${this._escapeHtml(detail)}</span>
+              </div>
+              <div class="peer-item-actions">
+                <span class="peer-badge">${this._escapeHtml(p.transport)}${rtt}</span>
+                <button class="btn-chip btn-chip-lime" type="button" data-open-remote-peer="${this._escapeHtml(p.id)}">🎛️ 遠端校準</button>
+              </div>
+            </li>`;
+        })
+        .join('');
+
+      for (const btn of this.el.hostPeerList.querySelectorAll('[data-open-remote-peer]')) {
+        btn.addEventListener('click', () => {
+          this._openRemoteCameraView(btn.dataset.openRemotePeer);
+        });
+      }
+    }
+
+    this.el.joinActiveBox.hidden = !isNode;
+    if (isNode) {
+      this.el.joinStatusText.textContent = `已加入房間 ${status.roomCode}（${status.roleLabel} · ${count > 0 ? '已找到主控台' : '等待主控台回應'}）`;
+      this.el.standbyRoleText.textContent = `${status.roleLabel} · 運作中`;
+    }
+
+    if (this.sourceMode === 'remote') {
+      this._renderRemoteToolbar();
+    }
+  }
+
+  /* ========================================================================
+     Remote Wireless Camera Control (Host <-> Old-Phone Camera Node) & Standby
+     ======================================================================== */
+  _isRemoteControlActive() {
+    return this.sourceMode === 'remote' && this.sync.role === 'host' && Boolean(this.activeRemotePeerId);
+  }
+
+  _getActiveVision() {
+    return this._isRemoteControlActive() ? this.remoteVision : this.vision;
+  }
+
+  _applyVisionConfigPatch(partial) {
+    if (this._isRemoteControlActive()) {
+      this.remoteVision.updateConfig(partial);
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+        action: 'set_vision_config',
+        config: partial,
+      });
+      return;
+    }
+    this.vision.updateConfig(partial);
+    this._savePrefs();
+    this._broadcastLocalCameraState();
+  }
+
+  _pushRemoteQuad(force = false) {
+    if (!this._isRemoteControlActive()) return;
+    const now = performance.now();
+    if (!force && now - this._lastRemoteQuadPushAt < 110) return;
+    this._lastRemoteQuadPushAt = now;
+    this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+      action: 'set_quad',
+      courtQuad: this.remoteVision.courtQuad,
+    });
+  }
+
+  _pushRemoteInnerLines(force = false) {
+    if (!this._isRemoteControlActive()) return;
+    const now = performance.now();
+    if (!force && now - this._lastRemoteQuadPushAt < 110) return;
+    this._lastRemoteQuadPushAt = now;
+    this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+      action: 'set_inner_lines',
+      innerLines: this.remoteVision.innerLines,
+      netOffset: this.remoteVision.config.netOffset,
+    });
+  }
+
+  _bindRemoteCameraEvents() {
+    this.el.selectRemotePeer.addEventListener('change', (e) => {
+      this._selectRemotePeer(e.target.value || null);
+    });
+
+    for (const btn of this.el.remoteFpsButtons) {
+      btn.addEventListener('click', () => {
+        const fps = Number(btn.dataset.remoteFps);
+        this.desiredRemoteFps = fps;
+        for (const b of this.el.remoteFpsButtons) {
+          b.classList.toggle('active', Number(b.dataset.remoteFps) === fps);
+        }
+        if (this._isRemoteControlActive()) {
+          this._requestRemotePreview(fps > 0);
+          this._showToast(
+            fps === 0
+              ? '已暫停遠端預覽串流（舊手機繼續本地辨識，更省電）'
+              : `已切換遠端預覽為 ${fps} FPS`,
+            false
+          );
+        }
+      });
+    }
+
+    this.el.btnRemoteSnap.addEventListener('click', () => {
+      if (!this._isRemoteControlActive()) return;
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'snapshot_once' });
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'request_state' });
+    });
+
+    this.el.btnRemoteCamToggle.addEventListener('click', () => {
+      if (!this._isRemoteControlActive()) return;
+      const st = this.remotePeersState.get(this.activeRemotePeerId);
+      const op = st?.sourceMode === 'camera' && st?.cameraActive ? 'stop' : 'start';
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'camera_control', op });
+      this._showToast(op === 'start' ? '已送出指令：啟動遠端攝影機' : '已送出指令：停止遠端攝影機', false);
+    });
+
+    this.el.btnRemoteFlipCam.addEventListener('click', () => {
+      if (!this._isRemoteControlActive()) return;
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'camera_control', op: 'flip' });
+      this._showToast('已送出指令：切換遠端前後鏡頭', false);
+    });
+
+    this.el.btnRemoteUltraWide.addEventListener('click', () => {
+      if (!this._isRemoteControlActive()) return;
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'camera_control', op: 'ultrawide' });
+      this._showToast('已送出指令：切換遠端超廣角', false);
+    });
+
+    this.el.selectRemoteLens.addEventListener('change', (e) => {
+      if (!this._isRemoteControlActive() || !e.target.value) return;
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+        action: 'camera_control',
+        op: 'select_lens',
+        deviceId: e.target.value,
+      });
+    });
+
+    this.el.sliderRemoteZoom.addEventListener('input', (e) => {
+      if (!this._isRemoteControlActive()) return;
+      const z = Number(e.target.value);
+      this.el.valRemoteZoom.textContent = `${z.toFixed(1)}×`;
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+        action: 'camera_control',
+        op: 'zoom',
+        zoom: z,
+      });
+    });
+
+    this.el.btnRemotePowerSave.addEventListener('click', () => {
+      if (!this._isRemoteControlActive()) return;
+      const st = this.remotePeersState.get(this.activeRemotePeerId);
+      const next = !st?.powerSaveMode;
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'set_power_save', enabled: next });
+      this._showToast(
+        next ? '已讓遠端舊手機進入 OLED 省電黑屏（鏡頭持續運作）' : '已喚醒遠端舊手機螢幕',
+        false
+      );
+    });
+
+    this.el.btnRemoteToggleSim.addEventListener('click', () => {
+      if (!this._isRemoteControlActive()) return;
+      const st = this.remotePeersState.get(this.activeRemotePeerId);
+      const op = st?.sourceMode === 'sim' ? 'source_camera' : 'source_sim';
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'camera_control', op });
+      this._showToast(op === 'source_sim' ? '遠端已切至虛擬球場模擬畫面' : '遠端已切回即時攝影機', false);
+    });
+  }
+
+  _bindStandbyEvents() {
+    const handleTap = () => {
+      const now = Date.now();
+      if (now - this._lastStandbyTapAt < 420) {
+        this._lastStandbyTapAt = 0;
+        this._setPowerSaveStandby(false);
+      } else {
+        this._lastStandbyTapAt = now;
+      }
+    };
+    this.el.cameraStandbyOverlay.addEventListener('click', handleTap);
+    this.el.btnExitStandby.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handleTap();
+    });
+  }
+
+  _setPowerSaveStandby(enabled, notifyHost = true) {
+    this.powerSaveMode = Boolean(enabled);
+    this.el.cameraStandbyOverlay.hidden = !this.powerSaveMode;
+    document.body.style.overflow = this.powerSaveMode ? 'hidden' : '';
+
+    if (this.powerSaveMode) {
+      if ('wakeLock' in navigator && !this.wakeLockDesired) {
+        this.wakeLockDesired = true;
+        this._acquireWakeLock();
+      }
+      this._updateStandbyHud();
+    } else if (this.theaterMode || !this.el.ledOverlay.hidden) {
+      document.body.style.overflow = 'hidden';
+    }
+
+    if (notifyHost && this.sync.isCameraNode) {
+      this._broadcastLocalCameraState();
+    }
+  }
+
+  _updateStandbyHud() {
+    if (!this.powerSaveMode) return;
+    const snap = this.lastRemoteSnap || this.engine.getSnapshot();
+    this.el.standbyRoleText.textContent = `${roleDisplayName(this.sync.role)} · 運作中`;
+    this.el.standbyScoreText.textContent = snap.callout || '0-0-2';
+    const ballTxt = this.vision.stats.ballDetected ? '球體鎖定中' : '球體搜尋中';
+    this.el.standbyMetaText.textContent = `房間 ${this.sync.roomCode || '----'} · ${this.vision.stats.fps} FPS · ${ballTxt}`;
+  }
+
+  _openRemoteCameraView(peerId) {
+    this._closeMultiCamModal();
+    this.activeRemotePeerId = peerId;
+    this._setSourceMode('remote');
+    this._selectRemotePeer(peerId);
+    this.el.visionStagePanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  _selectRemotePeer(peerId) {
+    const prevPeerId = this.activeRemotePeerId;
+    if (prevPeerId && prevPeerId !== peerId && this.sync.role === 'host') {
+      this.sync.sendRemoteCommand(prevPeerId, { action: 'set_preview', enabled: false, fps: 0 });
+    }
+    this.activeRemotePeerId = peerId || null;
+
+    if (this.activeRemotePeerId) {
+      const st = this.remotePeersState.get(this.activeRemotePeerId);
+      if (st) this._applyRemoteStateToProxy(st);
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'request_state' });
+      if (this.sourceMode === 'remote') {
+        this._requestRemotePreview(this.desiredRemoteFps > 0);
+      }
+    } else {
+      this._stopRemotePreview(false);
+    }
+
+    this._renderRemoteToolbar();
+    this._syncControlsFromState();
+  }
+
+  _requestRemotePreview(enableStream = true) {
+    clearInterval(this._remoteLeaseTimer);
+    this._remoteLeaseTimer = null;
+    if (!this._isRemoteControlActive()) return;
+
+    const peerId = this.activeRemotePeerId;
+    const fps = enableStream ? this.desiredRemoteFps : 0;
+    this.sync.sendRemoteCommand(peerId, {
+      action: 'set_preview',
+      enabled: fps > 0,
+      fps,
+    });
+
+    if (fps > 0) {
+      this._remoteLeaseTimer = setInterval(() => {
+        if (!this._isRemoteControlActive() || this.desiredRemoteFps <= 0) {
+          clearInterval(this._remoteLeaseTimer);
+          this._remoteLeaseTimer = null;
+          return;
+        }
+        this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+          action: 'set_preview',
+          enabled: true,
+          fps: this.desiredRemoteFps,
+        });
+      }, 7000);
+    }
+  }
+
+  _stopRemotePreview(sendStopCmd = true) {
+    clearInterval(this._remoteLeaseTimer);
+    this._remoteLeaseTimer = null;
+    if (sendStopCmd && this.sync.role === 'host' && this.activeRemotePeerId) {
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, {
+        action: 'set_preview',
+        enabled: false,
+        fps: 0,
+      });
+    }
+  }
+
+  _clearRemoteHostState() {
+    this._stopRemotePreview(false);
+    this.remotePeersState.clear();
+    this.remotePeerFrames.clear();
+    this.activeRemotePeerId = null;
+    if (this.sourceMode === 'remote') {
+      this._renderRemoteToolbar();
+      this._syncControlsFromState();
+    }
+  }
+
+  _applyRemoteStateToProxy(st) {
+    if (!st) return;
+    if (st.coverageMode) {
+      this.remoteVision.config.coverageMode = st.coverageMode;
+    }
+    if (st.courtQuad && !this.activeDragHandle) {
+      this.remoteVision.courtQuad = {
+        tl: { ...st.courtQuad.tl },
+        tr: { ...st.courtQuad.tr },
+        br: { ...st.courtQuad.br },
+        bl: { ...st.courtQuad.bl },
+      };
+      this.remoteVision._quadSig = '';
+    }
+    if (st.innerLines && !this.activeDragHandle) {
+      this.remoteVision.setInnerLines(st.innerLines);
+    }
+    if (st.visionConfig) {
+      this.remoteVision.updateConfig(st.visionConfig);
+    }
+    if (st.stats) {
+      this.remoteVision.stats = { ...this.remoteVision.stats, ...st.stats };
+      if (st.stats.ballPos) {
+        this.remoteVision.lastBall = { x: st.stats.ballPos.x, y: st.stats.ballPos.y, stage: st.stats.trackingStage };
+        this.remoteVision.framesSinceBall = 0;
+      } else {
+        this.remoteVision.framesSinceBall = 10;
+      }
+    }
+  }
+
+  _handleRemoteCameraState(state, meta) {
+    if (!meta?.from || !state) return;
+    this.remotePeersState.set(meta.from, { ...state, roleLabel: meta.roleLabel, transport: meta.transport });
+
+    if (!this.activeRemotePeerId) {
+      this.activeRemotePeerId = meta.from;
+    }
+
+    if (meta.from === this.activeRemotePeerId) {
+      this._applyRemoteStateToProxy(state);
+      if (state.lastSampledColor && this.sourceMode === 'remote') {
+        this.el.colorSwatch.style.background = state.lastSampledColor.hex;
+        this._showToast(
+          `遠端吸管取色完成：Hue ${state.lastSampledColor.hue}° (${state.lastSampledColor.hex})`,
+          false
+        );
+      }
+      if (this.sourceMode === 'remote') {
+        this._renderRemoteToolbar();
+        this._syncControlsFromState();
+      }
+    }
+  }
+
+  _handleRemoteCameraFrame(frame, meta) {
+    if (!meta?.from || !frame?.dataUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      this.remotePeerFrames.set(meta.from, {
+        img,
+        width: frame.width || img.naturalWidth || 480,
+        height: frame.height || img.naturalHeight || 270,
+        ballPos: frame.ballPos || null,
+        ballDetected: Boolean(frame.ballDetected),
+        fps: frame.fps || 0,
+        capturedAt: frame.capturedAt || Date.now(),
+      });
+      if (this.sourceMode === 'remote' && meta.from === this.activeRemotePeerId) {
+        this.el.stagePlaceholder.hidden = true;
+        this._syncStageAspectRatio(frame.width || img.naturalWidth, frame.height || img.naturalHeight);
+        if (frame.ballPos) {
+          this.remoteVision.lastBall = { x: frame.ballPos.x, y: frame.ballPos.y, stage: 'roi_hires' };
+          this.remoteVision.framesSinceBall = 0;
+        } else {
+          this.remoteVision.framesSinceBall = 10;
+        }
+        this.remoteVision.stats.fps = frame.fps || this.remoteVision.stats.fps;
+        this.remoteVision.stats.ballDetected = Boolean(frame.ballDetected);
+      }
+    };
+    img.src = frame.dataUrl;
+  }
+
+  _renderRemoteToolbar() {
+    const camPeers =
+      this.sync.role === 'host'
+        ? this.sync.getPeerList().filter((p) => isCameraRole(p.role))
+        : [];
+    const hasPeer = this._isRemoteControlActive() && camPeers.some((p) => p.id === this.activeRemotePeerId);
+
+    // Peer dropdown (visible when >= 1 remote camera is connected)
+    this.el.selectRemotePeer.hidden = camPeers.length <= 1;
+    if (camPeers.length > 0) {
+      this.el.selectRemotePeer.innerHTML = camPeers
+        .map((p) => {
+          const sel = p.id === this.activeRemotePeerId ? 'selected' : '';
+          return `<option value="${this._escapeHtml(p.id)}" ${sel}>${this._escapeHtml(p.roleLabel)} (${this._escapeHtml(p.transport)})</option>`;
         })
         .join('');
     }
 
-    const isNode = status.role === 'left_half' || status.role === 'right_half';
-    this.el.joinActiveBox.hidden = !isNode;
-    if (isNode) {
-      this.el.joinStatusText.textContent = `已加入房間 ${status.roomCode}（${status.roleLabel} · ${count > 0 ? '已找到主控台' : '等待主控台回應'}）`;
+    for (const b of this.el.remoteFpsButtons) {
+      b.classList.toggle('active', Number(b.dataset.remoteFps) === this.desiredRemoteFps);
+      b.disabled = !hasPeer;
     }
+    this.el.btnRemoteSnap.disabled = !hasPeer;
+    this.el.btnRemoteCamToggle.disabled = !hasPeer;
+    this.el.btnRemoteFlipCam.disabled = !hasPeer;
+    this.el.btnRemotePowerSave.disabled = !hasPeer;
+    this.el.btnRemoteToggleSim.disabled = !hasPeer;
+
+    if (!hasPeer) {
+      this.el.btnRemoteUltraWide.hidden = true;
+      this.el.selectRemoteLens.hidden = true;
+      this.el.remoteZoomWrap.hidden = true;
+      this.el.remoteStatusText.textContent =
+        this.sync.role === 'host'
+          ? `房間 ${this.sync.roomCode} 等待舊手機掃碼連線...`
+          : '請先點「多機掃碼」建立主控房間，讓舊手機掃 QR Code 變無線鏡頭';
+      if (this.sourceMode === 'remote') {
+        this.el.placeholderText.textContent =
+          this.sync.role === 'host'
+            ? `主控房間 ${this.sync.roomCode} 已就緒！請用舊手機掃描 QR Code 加入，即可在此即時看畫面與遠端拉 4 角校準`
+            : '用舊手機當無線鏡頭！點擊下方「建立主控房間」，舊手機掃碼後即可全程在主力手機看畫面、校準與控制';
+        this.el.btnPlaceholderAction.textContent =
+          this.sync.role === 'host' ? '顯示連線 QR Code' : '建立主控房間並顯示 QR Code';
+        this.el.stagePlaceholder.hidden = false;
+      }
+      return;
+    }
+
+    const peerInfo = camPeers.find((p) => p.id === this.activeRemotePeerId);
+    const st = this.remotePeersState.get(this.activeRemotePeerId);
+    const hasFrame = this.remotePeerFrames.has(this.activeRemotePeerId);
+
+    const camOn = Boolean(st?.sourceMode === 'camera' && st?.cameraActive);
+    this.el.btnRemoteCamToggle.textContent = camOn ? '⏹ 停止遠端相機' : '▶ 啟動遠端相機';
+    const facingLabel = st?.facingMode === 'user' ? '前置' : '後置';
+    this.el.btnRemoteFlipCam.textContent = `🔄 切前後鏡（${facingLabel}）`;
+    this.el.btnRemotePowerSave.classList.toggle('active', Boolean(st?.powerSaveMode));
+    this.el.btnRemotePowerSave.textContent = st?.powerSaveMode ? '☀️ 喚醒遠端螢幕' : '🔋 遠端省電黑屏';
+    this.el.btnRemoteToggleSim.textContent = st?.sourceMode === 'sim' ? '📷 切回實機鏡頭' : '🧪 遠端模擬測試';
+
+    // Remote ultra-wide & lenses & optical zoom
+    const showUltra = Boolean(st?.hasUltraWide || (st?.zoomRange && st.zoomRange.min < 1));
+    this.el.btnRemoteUltraWide.hidden = !showUltra;
+    if (this.sourceMode === 'remote') {
+      this.el.btnHudUltraWide.hidden = !showUltra;
+    }
+
+    if (Array.isArray(st?.lenses) && st.lenses.length > 1) {
+      this.el.selectRemoteLens.hidden = false;
+      this.el.selectRemoteLens.innerHTML = st.lenses
+        .map((l) => {
+          const sel = l.deviceId === st.selectedLensId ? 'selected' : '';
+          const prefix = l.isUltraWide ? '🔭 ' : '';
+          return `<option value="${this._escapeHtml(l.deviceId)}" ${sel}>${prefix}${this._escapeHtml(l.label)}</option>`;
+        })
+        .join('');
+    } else {
+      this.el.selectRemoteLens.hidden = true;
+    }
+
+    if (st?.zoomRange && st.zoomRange.max > st.zoomRange.min) {
+      this.el.remoteZoomWrap.hidden = false;
+      this.el.sliderRemoteZoom.min = String(st.zoomRange.min);
+      this.el.sliderRemoteZoom.max = String(st.zoomRange.max);
+      this.el.sliderRemoteZoom.step = String(st.zoomRange.step || 0.1);
+      const curZ = typeof st.currentZoom === 'number' ? st.currentZoom : st.zoomRange.min;
+      if (document.activeElement !== this.el.sliderRemoteZoom) {
+        this.el.sliderRemoteZoom.value = String(curZ);
+      }
+      this.el.valRemoteZoom.textContent = `${curZ.toFixed(1)}×`;
+    } else {
+      this.el.remoteZoomWrap.hidden = true;
+    }
+
+    const resTag = st?.videoWidth && st?.videoHeight ? `${st.videoWidth}×${st.videoHeight}` : '待命';
+    const rttTag = peerInfo?.rttMs ? ` · ${peerInfo.rttMs}ms` : '';
+    const sleepTag = st?.powerSaveMode ? ' · 🔋省電黑屏中' : '';
+    this.el.remoteStatusText.textContent = `${peerInfo?.roleLabel || '遠端鏡頭'} · ${peerInfo?.transport || 'WSS'}${rttTag} · ${resTag}${sleepTag}`;
+
+    if (this.sourceMode === 'remote') {
+      if (!hasFrame) {
+        this.el.placeholderText.textContent =
+          st && st.sourceMode === 'camera' && !st.cameraActive
+            ? '遠端舊手機的相機尚未啟動，點下方按鈕可遠端啟動（若為首次開啟，請在舊手機上允許一次相機權限）'
+            : '正在接收遠端鏡頭畫面...';
+        this.el.btnPlaceholderAction.textContent = '▶ 啟動遠端相機並刷新畫面';
+        this.el.stagePlaceholder.hidden = false;
+      } else {
+        this.el.stagePlaceholder.hidden = true;
+      }
+    }
+  }
+
+  _buildLocalCameraState(extra = {}) {
+    const vid = this.el.sourceVideo;
+    const isCam = this.sourceMode === 'camera' && Boolean(this.cameraStream);
+    const width = isCam
+      ? vid.videoWidth
+      : this.sourceMode === 'sim'
+        ? this.el.simCanvas.width
+        : vid.videoWidth || 0;
+    const height = isCam
+      ? vid.videoHeight
+      : this.sourceMode === 'sim'
+        ? this.el.simCanvas.height
+        : vid.videoHeight || 0;
+
+    return {
+      sourceMode: this.sourceMode,
+      cameraActive: isCam,
+      facingMode: this.facingMode,
+      videoWidth: width,
+      videoHeight: height,
+      zoomRange: this.cameraZoomRange,
+      currentZoom: this.currentCameraZoom,
+      hasUltraWide: Boolean(this.ultraWideDeviceId || (this.cameraZoomRange && this.cameraZoomRange.min < 1)),
+      lenses: this.availableLenses,
+      selectedLensId: this.selectedCameraDeviceId,
+      powerSaveMode: this.powerSaveMode,
+      previewFps: this.remotePreviewFps,
+      coverageMode: this.vision.config.coverageMode,
+      courtQuad: this.vision.courtQuad,
+      innerLines: this.vision.innerLines,
+      visionConfig: {
+        coverageMode: this.vision.config.coverageMode,
+        ballTrackingEnabled: this.vision.config.ballTrackingEnabled,
+        gestureEnabled: this.vision.config.gestureEnabled,
+        highResRoiEnabled: this.vision.config.highResRoiEnabled,
+        paddleHitFilterEnabled: this.vision.config.paddleHitFilterEnabled,
+        showMask: this.vision.config.showMask,
+        hueCenter: this.vision.config.hueCenter,
+        hueTolerance: this.vision.config.hueTolerance,
+        motionThreshold: this.vision.config.motionThreshold,
+        netOffset: this.vision.config.netOffset,
+        gestureHoldSec: this.vision.config.gestureHoldSec,
+        gestureCooldownSec: this.vision.config.gestureCooldownSec,
+      },
+      stats: {
+        fps: this.vision.stats.fps,
+        ballDetected: this.vision.stats.ballDetected,
+        ballPixels: this.vision.stats.ballPixels,
+        trackingStage: this.vision.stats.trackingStage,
+        lastEventText: this.vision.stats.lastEventText,
+        ballPos:
+          this.vision.lastBall && this.vision.framesSinceBall < 5
+            ? { x: this.vision.lastBall.x, y: this.vision.lastBall.y }
+            : null,
+      },
+      ...extra,
+    };
+  }
+
+  _broadcastLocalCameraState(targetPeerId = null, extra = {}) {
+    if (!this.sync.isCameraNode) return;
+    this._lastCamStateSentAt = performance.now();
+    this.sync.sendCameraState(this._buildLocalCameraState(extra), targetPeerId);
+  }
+
+  _captureAndSendRemoteFrame(frameSource, nowMs, { force = false, targetPeerId = null } = {}) {
+    if (!this.sync.isCameraNode || !frameSource) return;
+
+    if (!force) {
+      if (this.remotePreviewFps <= 0 || nowMs > this.remotePreviewLeaseUntil) return;
+      const minInterval = 1000 / Math.max(0.5, Math.min(6, this.remotePreviewFps));
+      if (nowMs - this._lastRemoteFrameSentAt < minInterval) return;
+    }
+
+    const srcW = frameSource.videoWidth || frameSource.width || 0;
+    const srcH = frameSource.videoHeight || frameSource.height || 0;
+    if (srcW <= 0 || srcH <= 0) return;
+
+    const maxW = 480;
+    const scale = Math.min(1, maxW / srcW);
+    const outW = Math.max(160, Math.round(srcW * scale));
+    const outH = Math.max(90, Math.round(srcH * scale));
+    if (this.remoteTxCanvas.width !== outW || this.remoteTxCanvas.height !== outH) {
+      this.remoteTxCanvas.width = outW;
+      this.remoteTxCanvas.height = outH;
+    }
+
+    try {
+      this.remoteTxCtx.drawImage(frameSource, 0, 0, outW, outH);
+      if (this.vision.config.showMask) {
+        this.remoteTxCtx.save();
+        this.remoteTxCtx.globalAlpha = 0.6;
+        this.remoteTxCtx.drawImage(this.vision.maskCanvas, 0, 0, outW, outH);
+        this.remoteTxCtx.restore();
+      }
+      const dataUrl = this.remoteTxCanvas.toDataURL('image/jpeg', 0.56);
+      this._lastRemoteFrameSentAt = nowMs;
+
+      this.sync.sendCameraFrame(
+        {
+          dataUrl,
+          width: outW,
+          height: outH,
+          ballPos:
+            this.vision.lastBall && this.vision.framesSinceBall < 5
+              ? { x: this.vision.lastBall.x, y: this.vision.lastBall.y }
+              : null,
+          ballDetected: this.vision.stats.ballDetected,
+          fps: this.vision.stats.fps,
+          showMask: this.vision.config.showMask,
+          capturedAt: Date.now(),
+        },
+        targetPeerId || this.remotePreviewTargetPeerId
+      );
+    } catch {
+      // Ignore transient canvas export errors
+    }
+  }
+
+  async _handleRemoteCommand(cmd, meta) {
+    if (!this.sync.isCameraNode || !cmd?.action) return;
+    const replyTo = meta?.from || null;
+
+    switch (cmd.action) {
+      case 'request_state': {
+        this._broadcastLocalCameraState(replyTo);
+        const frameSource = this._getCurrentLocalFrameSource();
+        if (frameSource) {
+          this._captureAndSendRemoteFrame(frameSource, performance.now(), { force: true, targetPeerId: replyTo });
+        }
+        return;
+      }
+      case 'set_preview': {
+        this.remotePreviewFps = cmd.enabled ? Math.max(0.5, Math.min(5, Number(cmd.fps) || 2)) : 0;
+        this.remotePreviewLeaseUntil = cmd.enabled ? performance.now() + 22000 : 0;
+        this.remotePreviewTargetPeerId = replyTo;
+        if (cmd.enabled) {
+          const frameSource = this._getCurrentLocalFrameSource();
+          if (frameSource) {
+            this._captureAndSendRemoteFrame(frameSource, performance.now(), { force: true, targetPeerId: replyTo });
+          }
+        }
+        return;
+      }
+      case 'snapshot_once': {
+        const frameSource = this._getCurrentLocalFrameSource();
+        if (frameSource) {
+          this._captureAndSendRemoteFrame(frameSource, performance.now(), { force: true, targetPeerId: replyTo });
+        }
+        return;
+      }
+      case 'set_quad': {
+        if (cmd.courtQuad?.tl && cmd.courtQuad?.tr && cmd.courtQuad?.br && cmd.courtQuad?.bl) {
+          this.vision.courtQuad = {
+            tl: { x: cmd.courtQuad.tl.x, y: cmd.courtQuad.tl.y },
+            tr: { x: cmd.courtQuad.tr.x, y: cmd.courtQuad.tr.y },
+            br: { x: cmd.courtQuad.br.x, y: cmd.courtQuad.br.y },
+            bl: { x: cmd.courtQuad.bl.x, y: cmd.courtQuad.bl.y },
+          };
+          this.vision._quadSig = '';
+          this._savePrefs();
+        }
+        return;
+      }
+      case 'set_inner_lines': {
+        if (cmd.innerLines) {
+          this.vision.setInnerLines(cmd.innerLines);
+        }
+        if (typeof cmd.netOffset === 'number') {
+          this.vision.updateConfig({ netOffset: cmd.netOffset });
+        }
+        this._syncControlsFromState();
+        this._savePrefs();
+        return;
+      }
+      case 'reset_quad': {
+        this.vision.resetCourtQuad();
+        this._syncControlsFromState();
+        this._savePrefs();
+        this._broadcastLocalCameraState(replyTo);
+        return;
+      }
+      case 'reset_inner_lines': {
+        this.vision.resetInnerLines();
+        this._syncControlsFromState();
+        this._savePrefs();
+        this._broadcastLocalCameraState(replyTo);
+        return;
+      }
+      case 'set_coverage': {
+        this._setCoverageMode(cmd.coverageMode || 'full', cmd.resetQuad !== false);
+        this._broadcastLocalCameraState(replyTo);
+        return;
+      }
+      case 'set_vision_config': {
+        if (cmd.config && typeof cmd.config === 'object') {
+          this.vision.updateConfig(cmd.config);
+          if (cmd.config.gestureEnabled) this.vision.resetBackgroundModel();
+          this._syncControlsFromState();
+          this._savePrefs();
+          this._broadcastLocalCameraState(replyTo);
+        }
+        return;
+      }
+      case 'sample_color': {
+        if (typeof cmd.x === 'number' && typeof cmd.y === 'number') {
+          const sampled = this.vision.sampleColorAt(cmd.x, cmd.y);
+          this._syncControlsFromState();
+          this.el.colorSwatch.style.background = sampled.hex;
+          this._savePrefs();
+          this._broadcastLocalCameraState(replyTo, {
+            lastSampledColor: { hex: sampled.hex, hue: this.vision.config.hueCenter },
+          });
+        }
+        return;
+      }
+      case 'recal_bg': {
+        this.vision.resetBackgroundModel();
+        this._broadcastLocalCameraState(replyTo);
+        return;
+      }
+      case 'set_power_save': {
+        this._setPowerSaveStandby(Boolean(cmd.enabled), false);
+        this._broadcastLocalCameraState(replyTo);
+        return;
+      }
+      case 'camera_control': {
+        const op = cmd.op;
+        if (op === 'start') {
+          if (this.sourceMode !== 'camera') this._setSourceMode('camera');
+          await this._startCamera({ deviceId: this.selectedCameraDeviceId });
+        } else if (op === 'stop') {
+          this._stopCamera();
+        } else if (op === 'flip') {
+          if (this.sourceMode !== 'camera') this._setSourceMode('camera');
+          await this._flipCamera();
+        } else if (op === 'ultrawide') {
+          await this._activateUltraWide();
+        } else if (op === 'select_lens' && cmd.deviceId) {
+          this.selectedCameraDeviceId = cmd.deviceId;
+          if (this.sourceMode !== 'camera') this._setSourceMode('camera');
+          await this._startCamera({ deviceId: cmd.deviceId });
+        } else if (op === 'zoom' && typeof cmd.zoom === 'number') {
+          await this._applyCameraZoom(cmd.zoom);
+        } else if (op === 'source_sim') {
+          this._setSourceMode('sim');
+        } else if (op === 'source_camera') {
+          this._setSourceMode('camera');
+          await this._startCamera({ deviceId: this.selectedCameraDeviceId });
+        }
+        this._broadcastLocalCameraState(replyTo);
+        const frameSource = this._getCurrentLocalFrameSource();
+        if (frameSource) {
+          setTimeout(
+            () => this._captureAndSendRemoteFrame(frameSource, performance.now(), { force: true, targetPeerId: replyTo }),
+            260
+          );
+        }
+      }
+    }
+  }
+
+  _getCurrentLocalFrameSource() {
+    if (this.sourceMode === 'sim') return this.el.simCanvas;
+    if (this.sourceMode === 'camera' && this.cameraStream && this.el.sourceVideo.readyState >= 2) {
+      return this.el.sourceVideo;
+    }
+    if (this.sourceMode === 'video' && this.videoObjectUrl && this.el.sourceVideo.readyState >= 2) {
+      return this.el.sourceVideo;
+    }
+    return null;
   }
 
   _setCoverageMode(mode, resetQuad = true) {
@@ -1103,6 +2025,7 @@ class PickleVisionApp {
       this.el.valNetOffset.textContent = '0%';
     }
     this._savePrefs();
+    this._broadcastLocalCameraState();
   }
 
   _setEditInnerLines(enabled, notify = true) {
@@ -1119,8 +2042,9 @@ class PickleVisionApp {
     this.el.btnResetInnerLines.hidden = !this.editInnerLines;
 
     if (notify && this.editInnerLines) {
+      const activeVis = this._getActiveVision();
       const hint =
-        this.vision.config.coverageMode === 'full'
+        activeVis.config.coverageMode === 'full'
           ? '已開啟內線微調：可拖曳「網頂/網底、左廚/右廚、左中/右中」對齊球場實線'
           : '已開啟半場內線微調：可拖曳「廚房線、發球中線」對齊球場實線';
       this._showToast(hint, false);
@@ -1142,18 +2066,27 @@ class PickleVisionApp {
 
     canvas.addEventListener('pointerdown', (e) => {
       const { x, y, rect } = getNormalizedPos(e);
+      const isRemote = this._isRemoteControlActive();
+      const activeVis = this._getActiveVision();
 
       if (this.eyedropperMode) {
-        const sampled = this.vision.sampleColorAt(x, y);
         this.eyedropperMode = false;
         this.el.btnEyedropper.classList.remove('active');
         canvas.classList.remove('eyedropper-cursor');
 
+        if (isRemote) {
+          this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'sample_color', x, y });
+          this._showToast('已送出遠端吸管取色指令，等待遠端鏡頭回傳色相...', false);
+          return;
+        }
+
+        const sampled = this.vision.sampleColorAt(x, y);
         this.el.sliderHue.value = String(this.vision.config.hueCenter);
         this.el.valHue.textContent = `${this.vision.config.hueCenter}°`;
         this.el.colorSwatch.style.background = sampled.hex;
         this._showToast(`已取色校準：Hue ${this.vision.config.hueCenter}° (${sampled.hex})`, false);
         this._savePrefs();
+        this._broadcastLocalCameraState();
         return;
       }
 
@@ -1164,7 +2097,7 @@ class PickleVisionApp {
 
       // Check inner handles first when inner-line calibration mode is active
       if (this.editInnerLines) {
-        const innerHandles = this.vision.getInnerHandles();
+        const innerHandles = activeVis.getInnerHandles();
         for (const ih of innerHandles) {
           const px = ih.pt.x * rect.width;
           const py = ih.pt.y * rect.height;
@@ -1176,7 +2109,7 @@ class PickleVisionApp {
         }
       }
 
-      const q = this.vision.courtQuad;
+      const q = activeVis.courtQuad;
       for (const key of ['tl', 'tr', 'br', 'bl']) {
         const px = q[key].x * rect.width;
         const py = q[key].y * rect.height;
@@ -1196,23 +2129,35 @@ class PickleVisionApp {
     canvas.addEventListener('pointermove', (e) => {
       if (!this.activeDragHandle) return;
       const { x, y } = getNormalizedPos(e);
+      const isRemote = this._isRemoteControlActive();
+      const activeVis = this._getActiveVision();
+
       if (outerKeys.has(this.activeDragHandle)) {
-        this.vision.courtQuad[this.activeDragHandle] = { x, y };
+        activeVis.courtQuad[this.activeDragHandle] = { x, y };
+        if (isRemote) this._pushRemoteQuad(false);
       } else {
-        this.vision.updateInnerHandle(this.activeDragHandle, { x, y });
-        const netPct = Math.round(this.vision.config.netOffset * 100);
+        activeVis.updateInnerHandle(this.activeDragHandle, { x, y });
+        const netPct = Math.round(activeVis.config.netOffset * 100);
         this.el.sliderNetOffset.value = String(netPct);
         this.el.valNetOffset.textContent = `${netPct > 0 ? '+' : ''}${netPct}%`;
+        if (isRemote) this._pushRemoteInnerLines(false);
       }
     });
 
     const endDrag = (e) => {
       if (!this.activeDragHandle) return;
+      const draggedKey = this.activeDragHandle;
       this.activeDragHandle = null;
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
       }
-      this._savePrefs();
+      if (this._isRemoteControlActive()) {
+        if (outerKeys.has(draggedKey)) this._pushRemoteQuad(true);
+        else this._pushRemoteInnerLines(true);
+      } else {
+        this._savePrefs();
+        this._broadcastLocalCameraState();
+      }
     };
     canvas.addEventListener('pointerup', endDrag);
     canvas.addEventListener('pointercancel', endDrag);
@@ -1223,11 +2168,21 @@ class PickleVisionApp {
     this.el.btnSoundToggle.classList.toggle('active', this.audio.soundEnabled);
     this._setActionMode(this.actionMode, false);
 
-    const cfg = this.vision.config;
+    const isRemote = this._isRemoteControlActive();
+    const activeVis = this._getActiveVision();
+    const cfg = activeVis.config;
+
+    this.el.remoteSettingsBanner.hidden = !isRemote;
+    if (isRemote) {
+      const peer = this.sync.getPeerList().find((p) => p.id === this.activeRemotePeerId);
+      this.el.remoteSettingsTargetName.textContent = peer?.roleLabel || '遠端無線鏡頭';
+    }
+
     for (const btn of this.el.coverageButtons) {
       btn.classList.toggle('active', btn.dataset.coverage === (cfg.coverageMode || 'full'));
     }
     this.el.sliderNetOffset.disabled = (cfg.coverageMode || 'full') !== 'full';
+    this.el.btnShowMask.classList.toggle('active', Boolean(cfg.showMask));
 
     this.el.chkAutoLandscape.checked = this.autoLandscape;
     this.el.chkServiceHighlight.checked = this.showServiceHighlight;
@@ -1707,8 +2662,8 @@ class PickleVisionApp {
       this._recordSnapshot(ev, '本機鏡頭');
     }
 
-    // If acting as a remote Camera Node (left_half / right_half), forward to Host!
-    if (this.sync.role === 'left_half' || this.sync.role === 'right_half') {
+    // If acting as a remote Camera Node (full / left_half / right_half), forward to Host!
+    if (this.sync.isCameraNode) {
       if (ev.kind === 'gesture') this.audio.playGestureTrigger();
       else if (ev.kind === 'ball_out') this.audio.playOutFault();
 
@@ -1859,7 +2814,7 @@ class PickleVisionApp {
   }
 
   /* ========================================================================
-     Source Switching: Simulator / Live Camera / Uploaded Video
+     Source Switching: Simulator / Live Camera / Uploaded Video / Remote Camera
      ======================================================================== */
   _setSourceMode(mode) {
     if (this.sourceMode === 'camera' && mode !== 'camera') {
@@ -1867,6 +2822,9 @@ class PickleVisionApp {
     }
     if (this.sourceMode === 'video' && mode !== 'video') {
       this.el.sourceVideo.pause();
+    }
+    if (this.sourceMode === 'remote' && mode !== 'remote') {
+      this._stopRemotePreview(true);
     }
 
     this.sourceMode = mode;
@@ -1879,6 +2837,7 @@ class PickleVisionApp {
     this.el.toolbarSim.hidden = mode !== 'sim';
     this.el.toolbarCamera.hidden = mode !== 'camera';
     this.el.toolbarVideo.hidden = mode !== 'video';
+    this.el.toolbarRemote.hidden = mode !== 'remote';
 
     this.vision.resetTrackingState();
     this.vision.resetBackgroundModel();
@@ -1886,8 +2845,10 @@ class PickleVisionApp {
     if (mode === 'sim') {
       this.el.sourceVideo.hidden = true;
       this.el.simCanvas.hidden = false;
+      this.el.simCanvas.width = 640;
+      this.el.simCanvas.height = 360;
       this.el.stagePlaceholder.hidden = true;
-      this._syncStageAspectRatio(this.el.simCanvas.width, this.el.simCanvas.height);
+      this._syncStageAspectRatio(640, 360);
     } else if (mode === 'camera') {
       this.el.simCanvas.hidden = true;
       this.el.sourceVideo.hidden = false;
@@ -1912,7 +2873,34 @@ class PickleVisionApp {
           this._syncStageAspectRatio(this.el.sourceVideo.videoWidth, this.el.sourceVideo.videoHeight);
         }
       }
+    } else if (mode === 'remote') {
+      this.el.sourceVideo.hidden = true;
+      this.el.simCanvas.hidden = false;
+      this.simDisplayCtx.fillStyle = '#070c14';
+      this.simDisplayCtx.fillRect(0, 0, this.el.simCanvas.width, this.el.simCanvas.height);
+
+      if (this.sync.role === 'host') {
+        const camPeers = this.sync.getPeerList().filter((p) => isCameraRole(p.role));
+        if (!this.activeRemotePeerId || !camPeers.some((p) => p.id === this.activeRemotePeerId)) {
+          this.activeRemotePeerId = camPeers[0]?.id || null;
+        }
+      }
+
+      if (this._isRemoteControlActive()) {
+        const st = this.remotePeersState.get(this.activeRemotePeerId);
+        if (st) this._applyRemoteStateToProxy(st);
+        this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'request_state' });
+        this._requestRemotePreview(this.desiredRemoteFps > 0);
+        const existingFrame = this.remotePeerFrames.get(this.activeRemotePeerId);
+        if (existingFrame) {
+          this._syncStageAspectRatio(existingFrame.width, existingFrame.height);
+        }
+      }
+      this._renderRemoteToolbar();
     }
+
+    this._syncControlsFromState();
+    this._broadcastLocalCameraState();
   }
 
   _syncStageAspectRatio(width, height) {
@@ -1985,19 +2973,22 @@ class PickleVisionApp {
       this.el.cameraStatusText.textContent = `即時串流中（${vid.videoWidth}×${vid.videoHeight} · ${camLabel}）`;
 
       this._inspectCameraCapabilities(track);
-      this._populateCameraLenses(settings.deviceId || null);
+      await this._populateCameraLenses(settings.deviceId || null);
 
       this.vision.resetTrackingState();
       this.vision.resetBackgroundModel();
+      this._broadcastLocalCameraState();
     } catch (err) {
       this.el.cameraStatusText.textContent = `無法啟動相機：${err.message || err.name}`;
       this.el.placeholderText.textContent = `相機啟動失敗（${err.name || '權限不足'}），請確認已允許網站使用攝影機。`;
       this.el.stagePlaceholder.hidden = false;
+      this._broadcastLocalCameraState();
     }
   }
 
   _inspectCameraCapabilities(track) {
     this.cameraZoomRange = null;
+    this.currentCameraZoom = null;
     this.el.zoomControlWrap.hidden = true;
     if (!track || typeof track.getCapabilities !== 'function') {
       this._updateUltraWideButtons();
@@ -2018,6 +3009,7 @@ class PickleVisionApp {
 
         // Automatically open at widest available angle (e.g. 0.5x Ultra-Wide!)
         const startZoom = minZ < 1 ? minZ : Math.min(1, maxZ);
+        this.currentCameraZoom = startZoom;
         this.el.sliderCamZoom.value = String(startZoom);
         this.el.valCamZoom.textContent = `${startZoom.toFixed(1)}×`;
         this.el.zoomControlWrap.hidden = false;
@@ -2036,6 +3028,7 @@ class PickleVisionApp {
     const track = this.cameraStream?.getVideoTracks?.()[0];
     if (!track || !this.cameraZoomRange) return;
     const clamped = Math.max(this.cameraZoomRange.min, Math.min(this.cameraZoomRange.max, zoomVal));
+    this.currentCameraZoom = clamped;
     this.el.sliderCamZoom.value = String(clamped);
     this.el.valCamZoom.textContent = `${clamped.toFixed(1)}×`;
     try {
@@ -2055,23 +3048,26 @@ class PickleVisionApp {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const cams = devices.filter((d) => d.kind === 'videoinput');
       this.ultraWideDeviceId = null;
+      this.availableLenses = cams.map((cam, idx) => {
+        const rawLabel = cam.label || `鏡頭 ${idx + 1}`;
+        const isUltraWide = /ultra\s*wide|0\.5x|超廣角/i.test(rawLabel) && !/front|前置/i.test(rawLabel);
+        if (isUltraWide && !this.ultraWideDeviceId) {
+          this.ultraWideDeviceId = cam.deviceId;
+        }
+        return { deviceId: cam.deviceId, label: rawLabel, isUltraWide };
+      });
 
-      if (cams.length <= 1) {
+      if (this.availableLenses.length <= 1) {
         this.el.selectCameraLens.hidden = true;
         this._updateUltraWideButtons();
         return;
       }
 
-      this.el.selectCameraLens.innerHTML = cams
-        .map((cam, idx) => {
-          const rawLabel = cam.label || `鏡頭 ${idx + 1}`;
-          const isUltraWide = /ultra\s*wide|0\.5x|超廣角/i.test(rawLabel) && !/front|前置/i.test(rawLabel);
-          if (isUltraWide && !this.ultraWideDeviceId) {
-            this.ultraWideDeviceId = cam.deviceId;
-          }
-          const prefix = isUltraWide ? '🔭 ' : '';
-          const selected = cam.deviceId === activeDeviceId ? 'selected' : '';
-          return `<option value="${this._escapeHtml(cam.deviceId)}" ${selected}>${prefix}${this._escapeHtml(rawLabel)}</option>`;
+      this.el.selectCameraLens.innerHTML = this.availableLenses
+        .map((lens) => {
+          const prefix = lens.isUltraWide ? '🔭 ' : '';
+          const selected = lens.deviceId === activeDeviceId ? 'selected' : '';
+          return `<option value="${this._escapeHtml(lens.deviceId)}" ${selected}>${prefix}${this._escapeHtml(lens.label)}</option>`;
         })
         .join('');
 
@@ -2088,7 +3084,9 @@ class PickleVisionApp {
     const show = Boolean(this.cameraStream && (hasOpticalWide || hasUltraWideLens));
 
     this.el.btnUltraWide.hidden = !show;
-    this.el.btnHudUltraWide.hidden = !show;
+    if (this.sourceMode !== 'remote') {
+      this.el.btnHudUltraWide.hidden = !show;
+    }
     if (show) {
       const zoomTag = hasOpticalWide ? ` (${this.cameraZoomRange.min}×)` : '';
       this.el.btnUltraWide.textContent = `🔭 超廣角${zoomTag}`;
@@ -2119,6 +3117,7 @@ class PickleVisionApp {
       this.el.sourceVideo.srcObject = null;
     }
     this.cameraZoomRange = null;
+    this.currentCameraZoom = null;
     this.el.zoomControlWrap.hidden = true;
     this._updateUltraWideButtons();
     this.el.btnCameraToggle.textContent = '啟動攝影機';
@@ -2126,6 +3125,7 @@ class PickleVisionApp {
     if (this.sourceMode === 'camera') {
       this.el.stagePlaceholder.hidden = false;
     }
+    this._broadcastLocalCameraState();
   }
 
   async _flipCamera() {
@@ -2163,6 +3163,11 @@ class PickleVisionApp {
   }
 
   _recalibrateBackground() {
+    if (this._isRemoteControlActive()) {
+      this.sync.sendRemoteCommand(this.activeRemotePeerId, { action: 'recal_bg' });
+      this._showToast('已遠端重新擷取舊手機的手勢感應背景模型', false);
+      return;
+    }
     this.vision.resetBackgroundModel();
     this._showToast('已重新擷取手勢感應區背景模型', false);
   }
@@ -2229,6 +3234,7 @@ class PickleVisionApp {
       this.autoLandscape &&
       !this.landscapeDismissed &&
       !this.theaterMode &&
+      !this.powerSaveMode &&
       this.el.ledOverlay.hidden &&
       this.el.multiCamModal.hidden &&
       this.el.snapshotModal.hidden
@@ -2318,8 +3324,18 @@ class PickleVisionApp {
   _startLoop() {
     const tick = (nowMs) => {
       let frameSource = null;
+      const isRemoteView = this.sourceMode === 'remote';
 
-      if (this.sourceMode === 'sim') {
+      if (isRemoteView) {
+        const frame = this.activeRemotePeerId ? this.remotePeerFrames.get(this.activeRemotePeerId) : null;
+        if (frame?.img) {
+          if (this.el.simCanvas.width !== frame.width || this.el.simCanvas.height !== frame.height) {
+            this.el.simCanvas.width = frame.width;
+            this.el.simCanvas.height = frame.height;
+          }
+          this.simDisplayCtx.drawImage(frame.img, 0, 0, frame.width, frame.height);
+        }
+      } else if (this.sourceMode === 'sim') {
         const simCanvas = this.simulator.step(nowMs);
         this.simDisplayCtx.drawImage(simCanvas, 0, 0, this.el.simCanvas.width, this.el.simCanvas.height);
         frameSource = simCanvas;
@@ -2335,17 +3351,29 @@ class PickleVisionApp {
 
       if (frameSource) {
         this.vision.processFrame(frameSource, nowMs);
+        if (this.sync.isCameraNode) {
+          this._captureAndSendRemoteFrame(frameSource, nowMs);
+          if (nowMs - this._lastCamStateSentAt > 4000) {
+            this._broadcastLocalCameraState();
+          }
+        }
+      }
+
+      if (this.powerSaveMode && nowMs - this._lastStandbyHudUpdate > 800) {
+        this._lastStandbyHudUpdate = nowMs;
+        this._updateStandbyHud();
       }
 
       const snap =
-        (this.sync.role === 'left_half' || this.sync.role === 'right_half') && this.lastRemoteSnap
+        this.sync.isCameraNode && this.lastRemoteSnap
           ? this.lastRemoteSnap
           : this.engine.getSnapshot();
       const leftTeam = snap.teams[snap.sides.left];
       const rightTeam = snap.teams[snap.sides.right];
       const servingCourtSide = snap.sides.left === snap.servingTeam ? 'left' : 'right';
 
-      this.vision.renderOverlay(
+      const activeVis = this._getActiveVision();
+      activeVis.renderOverlay(
         this.overlayCtx,
         this.el.overlayCanvas.width,
         this.el.overlayCanvas.height,
@@ -2365,15 +3393,17 @@ class PickleVisionApp {
         }
       );
 
-      this.el.telemetryFps.textContent = `${this.vision.stats.fps} FPS`;
-      if (this.vision.stats.ballDetected) {
-        const stageLabel = this.vision.stats.trackingStage === 'roi_hires' ? 'HD-ROI 鎖定' : '粗搜鎖定';
-        this.el.telemetryBall.textContent = `${stageLabel} (${this.vision.stats.ballPixels}px)`;
+      const stats = activeVis.stats;
+      this.el.telemetryFps.textContent = isRemoteView ? `遠端 ${stats.fps} FPS` : `${stats.fps} FPS`;
+      if (stats.ballDetected) {
+        const stageLabel = stats.trackingStage === 'roi_hires' ? 'HD-ROI 鎖定' : '粗搜鎖定';
+        const pxNote = stats.ballPixels ? ` (${stats.ballPixels}px)` : '';
+        this.el.telemetryBall.textContent = isRemoteView ? `遠端球體鎖定` : `${stageLabel}${pxNote}`;
       } else {
-        this.el.telemetryBall.textContent = '球體：搜尋中';
+        this.el.telemetryBall.textContent = isRemoteView ? '遠端：球體搜尋中' : '球體：搜尋中';
       }
-      this.el.telemetryBall.classList.toggle('detected', this.vision.stats.ballDetected);
-      this.el.telemetryLastEvent.textContent = this.vision.stats.lastEventText;
+      this.el.telemetryBall.classList.toggle('detected', Boolean(stats.ballDetected));
+      this.el.telemetryLastEvent.textContent = stats.lastEventText;
 
       requestAnimationFrame(tick);
     };

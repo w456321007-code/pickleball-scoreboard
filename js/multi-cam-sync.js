@@ -37,10 +37,16 @@ export function normalizeRoomCode(raw) {
     .slice(0, 8);
 }
 
+export function isCameraRole(role) {
+  return role === 'full' || role === 'left_half' || role === 'right_half';
+}
+
 export function roleDisplayName(role) {
   switch (role) {
     case 'host':
       return '主控計分板';
+    case 'full':
+      return '全場無線鏡頭';
     case 'left_half':
       return '左半場鏡頭';
     case 'right_half':
@@ -53,13 +59,13 @@ export function roleDisplayName(role) {
 export class MultiCamSync {
   constructor(options = {}) {
     this.deviceId = `dev_${Math.random().toString(36).slice(2, 9)}`;
-    this.role = 'standalone'; // 'standalone' | 'host' | 'left_half' | 'right_half'
+    this.role = 'standalone'; // 'standalone' | 'host' | 'full' | 'left_half' | 'right_half'
     this.roomCode = '';
     this.connectionState = 'idle'; // 'idle' | 'connecting' | 'connected' | 'reconnecting'
 
     this.mqtt = null;
     this.bc = null;
-    this.peers = new Map(); // peerId -> { id, role, lastSeen, transport, pc, dc, rttMs }
+    this.peers = new Map(); // peerId -> { id, role, lastSeen, transport, pc, dc, rttMs, camState }
     this.seenEvents = new Map(); // eventId -> timestamp (dedupe)
     this.heartbeatTimer = null;
     this.pruneTimer = null;
@@ -68,6 +74,9 @@ export class MultiCamSync {
     this.onRemoteVisionEvent = options.onRemoteVisionEvent || (() => {});
     this.onRemoteScoreSync = options.onRemoteScoreSync || (() => {});
     this.onHostStateRequest = options.onHostStateRequest || (() => null);
+    this.onRemoteCommand = options.onRemoteCommand || (() => {});
+    this.onRemoteCameraState = options.onRemoteCameraState || (() => {});
+    this.onRemoteCameraFrame = options.onRemoteCameraFrame || (() => {});
   }
 
   get topicBase() {
@@ -76,6 +85,10 @@ export class MultiCamSync {
 
   get isActive() {
     return this.role !== 'standalone' && Boolean(this.roomCode);
+  }
+
+  get isCameraNode() {
+    return isCameraRole(this.role);
   }
 
   getPeerList() {
@@ -88,6 +101,7 @@ export class MultiCamSync {
         roleLabel: roleDisplayName(p.role),
         transport: p.dc?.readyState === 'open' ? 'WebRTC P2P' : p.transport || 'WSS',
         rttMs: p.rttMs,
+        camState: p.camState || null,
       }));
   }
 
@@ -97,12 +111,12 @@ export class MultiCamSync {
     return code;
   }
 
-  joinAsCamera(roomCode, role = 'left_half') {
+  joinAsCamera(roomCode, role = 'full') {
     const code = normalizeRoomCode(roomCode);
     if (code.length < 4) {
       throw new Error('請輸入至少 4 碼的房間代碼');
     }
-    const validRole = role === 'right_half' ? 'right_half' : 'left_half';
+    const validRole = isCameraRole(role) ? role : 'full';
     this._connectRoom(code, validRole);
     return code;
   }
@@ -176,6 +190,56 @@ export class MultiCamSync {
       sentAt: Date.now(),
       snapshot: compact,
     });
+  }
+
+  /**
+   * Called by Host to remotely control or calibrate a specific Camera Node.
+   */
+  sendRemoteCommand(targetPeerId, command) {
+    if (!this.isActive || this.role !== 'host' || !targetPeerId || !command) return false;
+    const msg = {
+      type: 'remote_command',
+      from: this.deviceId,
+      to: targetPeerId,
+      role: this.role,
+      sentAt: Date.now(),
+      command,
+    };
+    return this._sendToPeer(targetPeerId, msg);
+  }
+
+  /**
+   * Called by Camera Node to report its current calibration, lens/zoom capabilities, and status to Host.
+   */
+  sendCameraState(state, targetPeerId = null) {
+    if (!this.isActive || !this.isCameraNode || !state) return false;
+    const msg = {
+      type: 'cam_state',
+      from: this.deviceId,
+      ...(targetPeerId ? { to: targetPeerId } : {}),
+      role: this.role,
+      sentAt: Date.now(),
+      state,
+    };
+    return targetPeerId ? this._sendToPeer(targetPeerId, msg) : this._broadcastData(msg);
+  }
+
+  /**
+   * Called by Camera Node to stream a compressed JPEG preview frame to Host for remote aiming/calibration.
+   */
+  sendCameraFrame(frame, targetPeerId = null) {
+    if (!this.isActive || !this.isCameraNode || !frame?.dataUrl) return false;
+    const msg = {
+      type: 'cam_frame',
+      from: this.deviceId,
+      ...(targetPeerId ? { to: targetPeerId } : {}),
+      role: this.role,
+      sentAt: Date.now(),
+      frame,
+    };
+    return targetPeerId
+      ? this._sendToPeer(targetPeerId, msg, { dropIfCongested: true })
+      : this._broadcastData(msg, { dropIfCongested: true });
   }
 
   _connectRoom(code, role) {
@@ -267,13 +331,31 @@ export class MultiCamSync {
   }
 
   /**
+   * Send a message directly to one peer via its WebRTC DataChannel when open, else WSS/BroadcastChannel.
+   */
+  _sendToPeer(peerId, msg, { dropIfCongested = false } = {}) {
+    const peer = this.peers.get(peerId);
+    if (peer?.dc && peer.dc.readyState === 'open') {
+      if (dropIfCongested && peer.dc.bufferedAmount > 128 * 1024) {
+        return false;
+      }
+      try {
+        peer.dc.send(JSON.stringify(msg));
+        return true;
+      } catch {}
+    }
+    return this._sendRaw(msg);
+  }
+
+  /**
    * Prefer open WebRTC P2P DataChannels when available, falling back to WSS/BroadcastChannel.
    */
-  _broadcastData(msg) {
+  _broadcastData(msg, { dropIfCongested = false } = {}) {
     let sentViaRtc = false;
     const str = JSON.stringify(msg);
     for (const peer of this.peers.values()) {
       if (peer.dc && peer.dc.readyState === 'open') {
+        if (dropIfCongested && peer.dc.bufferedAmount > 128 * 1024) continue;
         try {
           peer.dc.send(str);
           sentViaRtc = true;
@@ -317,6 +399,7 @@ export class MultiCamSync {
         pc: null,
         dc: null,
         rttMs: null,
+        camState: null,
       };
       this.peers.set(msg.from, peer);
     } else if (peer) {
@@ -337,6 +420,9 @@ export class MultiCamSync {
         if (this.role === 'host') {
           const snap = this.onHostStateRequest();
           if (snap) this.broadcastScoreSnapshot(snap);
+          if (isCameraRole(msg.role)) {
+            this.sendRemoteCommand(msg.from, { action: 'request_state' });
+          }
         }
         this._emitStatus();
       }
@@ -374,6 +460,47 @@ export class MultiCamSync {
         latencyMs: latency,
       });
       this._emitStatus();
+      return;
+    }
+
+    if (msg.type === 'cam_state' && this.role === 'host') {
+      const latency = msg.sentAt ? Math.max(1, now - msg.sentAt) : null;
+      if (peer) {
+        peer.camState = msg.state;
+        if (latency !== null && latency < 10000) peer.rttMs = latency;
+      }
+      this.onRemoteCameraState(msg.state, {
+        from: msg.from,
+        role: msg.role || peer?.role,
+        roleLabel: roleDisplayName(msg.role || peer?.role),
+        transport,
+        latencyMs: latency,
+      });
+      this._emitStatus();
+      return;
+    }
+
+    if (msg.type === 'cam_frame' && this.role === 'host') {
+      const latency = msg.sentAt ? Math.max(1, now - msg.sentAt) : null;
+      if (peer && latency !== null && latency < 10000) {
+        peer.rttMs = latency;
+      }
+      this.onRemoteCameraFrame(msg.frame, {
+        from: msg.from,
+        role: msg.role || peer?.role,
+        roleLabel: roleDisplayName(msg.role || peer?.role),
+        transport,
+        latencyMs: latency,
+      });
+      return;
+    }
+
+    if (msg.type === 'remote_command' && this.isCameraNode) {
+      this.onRemoteCommand(msg.command, {
+        from: msg.from,
+        role: msg.role || 'host',
+        transport,
+      });
       return;
     }
 
@@ -484,6 +611,9 @@ export class MultiCamSync {
       if (this.role === 'host') {
         const snap = this.onHostStateRequest();
         if (snap) this.broadcastScoreSnapshot(snap);
+        if (isCameraRole(peer.role)) {
+          this.sendRemoteCommand(peer.id, { action: 'request_state' });
+        }
       }
     };
     dc.onmessage = (ev) => {

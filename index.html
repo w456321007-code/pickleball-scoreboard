@@ -58,6 +58,8 @@
         <span id="syncSummaryText">房間代碼 PV8K2M · 等待副鏡頭掃碼加入</span>
       </div>
       <div class="sync-strip-actions">
+        <button id="btnSyncOpenRemote" class="btn-chip btn-chip-lime" type="button" hidden>📡 遠端看畫面與校準</button>
+        <button id="btnSyncStandby" class="btn-chip" type="button" hidden>🔋 省電黑屏待命</button>
         <button id="btnSyncShowQr" class="btn-chip" type="button">顯示 QR Code</button>
         <button id="btnSyncLeaveBar" class="btn-danger-ghost" type="button">斷開連線</button>
       </div>
@@ -169,6 +171,9 @@
           </button>
           <button id="tabVideo" class="seg-tab" role="tab" aria-selected="false" data-source="video" type="button">
             上傳比賽影片
+          </button>
+          <button id="tabRemote" class="seg-tab" role="tab" aria-selected="false" data-source="remote" type="button">
+            📡 遠端鏡頭 <span class="tab-badge-count" id="remoteTabCount" hidden>0</span>
           </button>
         </div>
 
@@ -286,6 +291,28 @@
         <button id="btnVideoPlayPause" class="btn-chip" type="button" disabled>播放 / 暫停</button>
         <button id="btnVideoRestart" class="btn-chip" type="button" disabled>重頭播放</button>
         <span class="toolbar-hint" id="videoStatusText">支援本地比賽影片即時分析</span>
+      </div>
+
+      <div class="source-toolbar toolbar-remote" id="toolbarRemote" hidden>
+        <select id="selectRemotePeer" class="lens-select" aria-label="選擇遠端鏡頭裝置" hidden></select>
+        <div class="segmented-mini" role="group" aria-label="遠端預覽畫質與省電">
+          <button id="btnRemoteFps3" class="seg-mini active" data-remote-fps="3" type="button">3 FPS 校準</button>
+          <button id="btnRemoteFps1" class="seg-mini" data-remote-fps="1" type="button">1 FPS 監看</button>
+          <button id="btnRemoteFps0" class="seg-mini" data-remote-fps="0" type="button">⏸ 省電停流</button>
+        </div>
+        <button id="btnRemoteSnap" class="btn-chip" type="button" title="立即向遠端鏡頭抓拍一張即時畫面">📸 刷新畫面</button>
+        <button id="btnRemoteCamToggle" class="btn-primary-sm" type="button">▶ 啟動遠端相機</button>
+        <button id="btnRemoteFlipCam" class="btn-chip" type="button">🔄 切前後鏡</button>
+        <button id="btnRemoteUltraWide" class="btn-chip btn-chip-lime" type="button" hidden>🔭 遠端超廣角</button>
+        <select id="selectRemoteLens" class="lens-select" aria-label="選擇遠端手機鏡頭" hidden></select>
+        <div class="zoom-inline" id="remoteZoomWrap" hidden>
+          <span class="toolbar-label">遠端視角</span>
+          <input id="sliderRemoteZoom" type="range" min="0.5" max="2" step="0.1" value="1" />
+          <span class="slider-val" id="valRemoteZoom">1.0×</span>
+        </div>
+        <button id="btnRemotePowerSave" class="btn-chip" type="button" title="讓遠端舊手機進入 OLED 省電黑屏（鏡頭與辨識持續運作）">🔋 遠端省電黑屏</button>
+        <button id="btnRemoteToggleSim" class="btn-chip" type="button" title="遠端切換實機鏡頭或虛擬球場模擬測試">🧪 遠端模擬測試</button>
+        <span class="toolbar-hint" id="remoteStatusText">尚未連線遠端鏡頭</span>
       </div>
 
       <!-- Shared Calibration, Coverage Mode & Eyedropper Bar -->
@@ -455,6 +482,9 @@
       <!-- Panel 1: Vision & Gesture Parameters -->
       <section class="control-card" aria-label="影像與手勢辨識設定">
         <h2 class="card-title">影像辨識與手勢參數</h2>
+        <div class="remote-settings-banner" id="remoteSettingsBanner" hidden>
+          📡 目前正在遠端設定：<strong id="remoteSettingsTargetName">全場無線鏡頭</strong>（以下開關、滑桿與上方框線會即時同步至舊手機）
+        </div>
 
         <div class="setting-row">
           <label class="setting-label">偵測觸發模式</label>
@@ -622,23 +652,40 @@
     </div>
   </div>
 
-  <!-- Multi-Phone QR Pairing & Split-Court Sync Modal -->
-  <div id="multiCamModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="多手機掃碼串連">
+  <!-- OLED Power-Save Camera Standby Overlay (for Dedicated Wireless Camera Phone) -->
+  <div id="cameraStandbyOverlay" class="standby-overlay" hidden role="dialog" aria-label="無線鏡頭省電黑屏待命">
+    <div class="standby-center">
+      <div class="standby-pill">
+        <span class="standby-dot"></span>
+        <span id="standbyRoleText">全場無線鏡頭 · 運作中</span>
+      </div>
+      <div class="standby-score" id="standbyScoreText">0-0-2</div>
+      <div class="standby-meta" id="standbyMetaText">房間 ---- · 0 FPS · 球體搜尋中</div>
+      <p class="standby-hint">
+        OLED 省電黑屏中（鏡頭與自動辨識持續全速運作，可由主控手機遠端校準與控制）<br />
+        <strong>連點螢幕兩下</strong> 可退出省電黑屏
+      </p>
+      <button id="btnExitStandby" class="standby-exit-btn" type="button">點兩下退出省電黑屏</button>
+    </div>
+  </div>
+
+  <!-- Multi-Phone QR Pairing & Wireless Camera Remote Control Modal -->
+  <div id="multiCamModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="無線鏡頭與多機掃碼串連">
     <div class="modal-card">
       <div class="modal-head">
         <div>
-          <h2>多手機掃碼串連（左右半場分工）</h2>
-          <p class="modal-sub">每支手機各自跑本地影像辨識，透過 WebRTC P2P 秒速同步落點事件與截圖</p>
+          <h2>無線鏡頭＆多機掃碼串連</h2>
+          <p class="modal-sub">把舊手機變專用無線鏡頭！掃碼即連，主力手機可遠端看畫面、拖曳 4 角校準、控超廣角與開關省電黑屏</p>
         </div>
         <button id="btnCloseMultiCam" class="btn-icon-close" type="button" aria-label="關閉">✕</button>
       </div>
 
       <div class="segmented-tabs modal-tabs" role="tablist">
         <button id="tabMcHost" class="seg-tab active" type="button" role="tab" aria-selected="true">
-          建立房間（主控台）
+          主力手機（主控台）
         </button>
         <button id="tabMcJoin" class="seg-tab" type="button" role="tab" aria-selected="false">
-          加入房間（副鏡頭）
+          舊手機（當無線鏡頭）
         </button>
       </div>
 
@@ -657,9 +704,10 @@
 
         <div id="hostQrArea" class="qr-section" hidden>
           <div class="qr-role-picker">
-            <span class="setting-label">副手機掃描後自動進入：</span>
+            <span class="setting-label">舊手機掃描後角色：</span>
             <div class="segmented-mini">
-              <button id="btnQrRoleLeft" class="seg-mini active" type="button">左半場鏡頭</button>
+              <button id="btnQrRoleFull" class="seg-mini active" type="button">全場無線鏡頭</button>
+              <button id="btnQrRoleLeft" class="seg-mini" type="button">左半場鏡頭</button>
               <button id="btnQrRoleRight" class="seg-mini" type="button">右半場鏡頭</button>
             </div>
           </div>
@@ -668,23 +716,24 @@
             <canvas id="qrCanvas" width="240" height="240"></canvas>
           </div>
           <p class="qr-hint" id="qrHintText">
-            用另一支手機的「原生相機」掃描此 QR Code，即自動以<strong>左半場鏡頭</strong>連線！
+            用舊手機的「原生相機」掃描此 QR Code，即自動以<strong>全場無線鏡頭</strong>連線，並在主力手機遠端控鏡與校準！
           </p>
 
           <div class="qr-actions">
             <button id="btnCopyInvite" class="btn-chip" type="button">複製連線網址</button>
-            <button id="btnOpenTestLeft" class="btn-chip btn-chip-blue" type="button">新分頁測試左半場</button>
-            <button id="btnOpenTestRight" class="btn-chip btn-chip-orange" type="button">新分頁測試右半場</button>
+            <button id="btnOpenTestFull" class="btn-chip btn-chip-lime" type="button">新分頁測試全場鏡頭</button>
+            <button id="btnOpenTestLeft" class="btn-chip btn-chip-blue" type="button">測左半場</button>
+            <button id="btnOpenTestRight" class="btn-chip btn-chip-orange" type="button">測右半場</button>
           </div>
         </div>
 
         <div class="peers-section">
           <div class="log-header">
-            <span>已連線裝置</span>
+            <span>已連線鏡頭裝置</span>
             <span class="log-count" id="hostPeerCount">0 台</span>
           </div>
           <ul class="peer-list" id="hostPeerList">
-            <li class="peer-empty">尚未有副鏡頭連線</li>
+            <li class="peer-empty">尚未有無線鏡頭連線</li>
           </ul>
         </div>
       </div>
@@ -692,9 +741,10 @@
       <!-- Join Tab -->
       <div id="panelMcJoin" class="modal-body" hidden>
         <div class="setting-row">
-          <label class="setting-label">這支手機負責哪一半場？</label>
+          <label class="setting-label">這支舊手機要拍哪個範圍？</label>
           <div class="segmented-mini">
-            <button id="btnJoinRoleLeft" class="seg-mini active" type="button">左半場鏡頭</button>
+            <button id="btnJoinRoleFull" class="seg-mini active" type="button">全場無線鏡頭</button>
+            <button id="btnJoinRoleLeft" class="seg-mini" type="button">左半場鏡頭</button>
             <button id="btnJoinRoleRight" class="seg-mini" type="button">右半場鏡頭</button>
           </div>
         </div>
