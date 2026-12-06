@@ -204,7 +204,8 @@
             <button id="btnHudRightWin" class="hud-btn hud-btn-right" type="button">右贏</button>
             <button id="btnHudUndo" class="hud-btn" type="button" title="復原">↶</button>
             <button id="btnHudUltraWide" class="hud-btn hud-btn-lime" type="button" hidden>🔭 超廣角</button>
-            <button id="btnHudLockQuad" class="hud-btn" type="button" title="鎖定/解鎖球場4角">🔓</button>
+            <button id="btnHudEditInner" class="hud-btn" type="button" title="開關內線微調（網線/廚房線/發球中線）">🎛️ 內線</button>
+            <button id="btnHudLockQuad" class="hud-btn" type="button" title="鎖定/解鎖球場框">🔓</button>
             <button id="btnExitTheater" class="hud-btn hud-btn-exit" type="button">✕ 退出</button>
           </div>
         </div>
@@ -298,8 +299,18 @@
           <span class="swatch" id="colorSwatch"></span>
           <span>吸管取色</span>
         </button>
+        <button id="btnEditInnerLines" class="btn-chip" type="button" title="顯示可拖曳的球網中線、左右廚房線與發球中線把手">
+          🎛️ 微調內線
+        </button>
+        <button id="btnResetInnerLines" class="btn-chip" type="button" hidden title="還原內線為官方 7/22 標準比例">
+          重設標準內線
+        </button>
         <button id="btnLockQuad" class="btn-chip" type="button">🔓 拖曳校準球場 4 角</button>
         <button id="btnResetQuad" class="btn-chip" type="button">重設球場框</button>
+        <label class="switch-item switch-compact" title="依目前發球方與奇偶數高亮顯示發球站位格與斜對角目標格">
+          <input id="chkServiceHighlight" type="checkbox" checked />
+          <span>✨ 發球格高亮</span>
+        </label>
         <button id="btnRecalBg" class="btn-chip" type="button">重設手勢背景</button>
         <button id="btnShowMask" class="btn-chip" type="button">顯示追蹤遮罩</button>
       </div>

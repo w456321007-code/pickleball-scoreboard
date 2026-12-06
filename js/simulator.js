@@ -4,7 +4,11 @@
  * animated optic yellow-green ball physics, and raised-hand gestures feeding directly into VisionEngine.
  */
 
-import { getDefaultQuadForCoverage } from './geometry.js';
+import {
+  getDefaultQuadForCoverage,
+  getKitchenLines,
+  getServiceCenterlines,
+} from './geometry.js';
 import { GESTURE_ZONES } from './vision-engine.js';
 
 export class CourtSimulator {
@@ -215,12 +219,16 @@ export class CourtSimulator {
     ctx.fillStyle = '#256099';
     ctx.fill();
 
-    // Non-Volley Zone (Kitchen)
+    // Non-Volley Zone (Kitchen) & Service Centerlines (true projective alignment)
+    const kitchens = getKitchenLines(q, 0, mode);
+    const serviceMids = getServiceCenterlines(q, 0, mode);
+    const pt = (p) => ({ x: p.x * w, y: p.y * h });
+
     if (mode === 'full') {
-      const kLTop = lerp(tl, tr, 0.34);
-      const kRTop = lerp(tl, tr, 0.66);
-      const kRBot = lerp(bl, br, 0.66);
-      const kLBot = lerp(bl, br, 0.34);
+      const kLTop = pt(kitchens.left.top);
+      const kLBot = pt(kitchens.left.bottom);
+      const kRTop = pt(kitchens.right.top);
+      const kRBot = pt(kitchens.right.bottom);
 
       ctx.beginPath();
       ctx.moveTo(kLTop.x, kLTop.y);
@@ -238,18 +246,18 @@ export class CourtSimulator {
       ctx.lineTo(kLBot.x, kLBot.y);
       ctx.moveTo(kRTop.x, kRTop.y);
       ctx.lineTo(kRBot.x, kRBot.y);
-      const midL = lerp(tl, bl, 0.5);
-      const midKL = lerp(kLTop, kLBot, 0.5);
-      const midKR = lerp(kRTop, kRBot, 0.5);
-      const midR = lerp(tr, br, 0.5);
-      ctx.moveTo(midL.x, midL.y);
-      ctx.lineTo(midKL.x, midKL.y);
-      ctx.moveTo(midKR.x, midKR.y);
-      ctx.lineTo(midR.x, midR.y);
+      const sL0 = pt(serviceMids.left.start);
+      const sL1 = pt(serviceMids.left.end);
+      const sR0 = pt(serviceMids.right.start);
+      const sR1 = pt(serviceMids.right.end);
+      ctx.moveTo(sL0.x, sL0.y);
+      ctx.lineTo(sL1.x, sL1.y);
+      ctx.moveTo(sR0.x, sR0.y);
+      ctx.lineTo(sR1.x, sR1.y);
       ctx.stroke();
     } else if (mode === 'left_half') {
-      const kTop = lerp(tl, tr, 1 - 7 / 22);
-      const kBot = lerp(bl, br, 1 - 7 / 22);
+      const kTop = pt(kitchens.left.top);
+      const kBot = pt(kitchens.left.bottom);
       ctx.beginPath();
       ctx.moveTo(kTop.x, kTop.y);
       ctx.lineTo(tr.x, tr.y);
@@ -264,14 +272,14 @@ export class CourtSimulator {
       ctx.beginPath();
       ctx.moveTo(kTop.x, kTop.y);
       ctx.lineTo(kBot.x, kBot.y);
-      const midBase = lerp(tl, bl, 0.5);
-      const midK = lerp(kTop, kBot, 0.5);
-      ctx.moveTo(midBase.x, midBase.y);
-      ctx.lineTo(midK.x, midK.y);
+      const sL0 = pt(serviceMids.left.start);
+      const sL1 = pt(serviceMids.left.end);
+      ctx.moveTo(sL0.x, sL0.y);
+      ctx.lineTo(sL1.x, sL1.y);
       ctx.stroke();
     } else if (mode === 'right_half') {
-      const kTop = lerp(tl, tr, 7 / 22);
-      const kBot = lerp(bl, br, 7 / 22);
+      const kTop = pt(kitchens.right.top);
+      const kBot = pt(kitchens.right.bottom);
       ctx.beginPath();
       ctx.moveTo(tl.x, tl.y);
       ctx.lineTo(kTop.x, kTop.y);
@@ -286,10 +294,10 @@ export class CourtSimulator {
       ctx.beginPath();
       ctx.moveTo(kTop.x, kTop.y);
       ctx.lineTo(kBot.x, kBot.y);
-      const midBase = lerp(tr, br, 0.5);
-      const midK = lerp(kTop, kBot, 0.5);
-      ctx.moveTo(midK.x, midK.y);
-      ctx.lineTo(midBase.x, midBase.y);
+      const sR0 = pt(serviceMids.right.start);
+      const sR1 = pt(serviceMids.right.end);
+      ctx.moveTo(sR0.x, sR0.y);
+      ctx.lineTo(sR1.x, sR1.y);
       ctx.stroke();
     }
 

@@ -42,15 +42,25 @@ class PickleVisionApp {
     if (this.prefs.courtQuad) {
       this.vision.courtQuad = this.prefs.courtQuad;
     }
+    if (this.prefs.innerLines) {
+      this.vision.setInnerLines(this.prefs.innerLines);
+    }
 
     this.simulator = new CourtSimulator(640, 360);
     this.simulator.setCoverageMode(this.vision.config.coverageMode || 'full');
 
     // Multi-Phone Sync Hub
+    this.lastRemoteSnap = null;
     this.sync = new MultiCamSync({
-      onStatusChange: (status) => this._renderSyncStatus(status),
+      onStatusChange: (status) => {
+        if (status.role === 'standalone') this.lastRemoteSnap = null;
+        this._renderSyncStatus(status);
+      },
       onRemoteVisionEvent: (ev, meta) => this._handleRemoteVisionEvent(ev, meta),
-      onRemoteScoreSync: (snap) => this._renderScoreboard(snap, true),
+      onRemoteScoreSync: (snap) => {
+        this.lastRemoteSnap = snap;
+        this._renderScoreboard(snap, true);
+      },
       onHostStateRequest: () => this.engine.getSnapshot(),
     });
 
@@ -70,6 +80,8 @@ class PickleVisionApp {
     this.cameraStream = null;
     this.videoObjectUrl = null;
     this.calibrationLocked = false;
+    this.editInnerLines = false;
+    this.showServiceHighlight = this.prefs.showServiceHighlight !== false;
     this.eyedropperMode = false;
     this.activeDragHandle = null;
     this.pendingConfirmEvent = null;
@@ -123,7 +135,9 @@ class PickleVisionApp {
         actionMode: this.actionMode,
         borderlineConfirm: this.borderlineConfirm,
         autoLandscape: this.autoLandscape,
+        showServiceHighlight: this.showServiceHighlight,
         courtQuad: this.vision.courtQuad,
+        innerLines: this.vision.innerLines,
         matchmaker: this.matchmaker.toJSON(),
         visionConfig: {
           coverageMode: this.vision.config.coverageMode,
@@ -209,6 +223,7 @@ class PickleVisionApp {
       btnHudRightWin: $('btnHudRightWin'),
       btnHudUndo: $('btnHudUndo'),
       btnHudUltraWide: $('btnHudUltraWide'),
+      btnHudEditInner: $('btnHudEditInner'),
       btnHudLockQuad: $('btnHudLockQuad'),
       btnExitTheater: $('btnExitTheater'),
       sourceTabs: Array.from(document.querySelectorAll('.seg-tab[data-source]')),
@@ -254,8 +269,11 @@ class PickleVisionApp {
       // Calibration & Snapshots
       btnEyedropper: $('btnEyedropper'),
       colorSwatch: $('colorSwatch'),
+      btnEditInnerLines: $('btnEditInnerLines'),
+      btnResetInnerLines: $('btnResetInnerLines'),
       btnLockQuad: $('btnLockQuad'),
       btnResetQuad: $('btnResetQuad'),
+      chkServiceHighlight: $('chkServiceHighlight'),
       btnRecalBg: $('btnRecalBg'),
       btnShowMask: $('btnShowMask'),
       snapshotStrip: $('snapshotStrip'),
@@ -575,11 +593,28 @@ class PickleVisionApp {
       this.el.btnEyedropper.classList.toggle('active', this.eyedropperMode);
       this.el.overlayCanvas.classList.toggle('eyedropper-cursor', this.eyedropperMode);
     });
+    this.el.btnEditInnerLines.addEventListener('click', () => {
+      this._setEditInnerLines(!this.editInnerLines, true);
+    });
+    this.el.btnResetInnerLines.addEventListener('click', () => {
+      this.vision.resetInnerLines();
+      this.el.sliderNetOffset.value = '0';
+      this.el.valNetOffset.textContent = '0%';
+      this._savePrefs();
+      this._showToast('已還原標準內線比例（廚房線 7/22、發球中線 50%）', false);
+    });
+    this.el.chkServiceHighlight.addEventListener('change', (e) => {
+      this.showServiceHighlight = e.target.checked;
+      this._savePrefs();
+    });
     this.el.btnLockQuad.addEventListener('click', () => {
       this.calibrationLocked = !this.calibrationLocked;
       this.el.btnLockQuad.classList.toggle('active', this.calibrationLocked);
       this.el.btnLockQuad.textContent = this.calibrationLocked ? '🔒 球場框已鎖定' : '🔓 拖曳校準球場 4 角';
       this.el.btnHudLockQuad.textContent = this.calibrationLocked ? '🔒' : '🔓';
+      if (this.calibrationLocked && this.editInnerLines) {
+        this._setEditInnerLines(false, false);
+      }
     });
     this.el.btnResetQuad.addEventListener('click', () => {
       this.vision.resetCourtQuad();
@@ -731,6 +766,7 @@ class PickleVisionApp {
     this.el.btnHudLeftWin.addEventListener('click', () => this.engine.awardRallyToSide('left'));
     this.el.btnHudRightWin.addEventListener('click', () => this.engine.awardRallyToSide('right'));
     this.el.btnHudUndo.addEventListener('click', () => this.engine.undo());
+    this.el.btnHudEditInner.addEventListener('click', () => this.el.btnEditInnerLines.click());
     this.el.btnHudLockQuad.addEventListener('click', () => this.el.btnLockQuad.click());
     this.el.btnHudUltraWide.addEventListener('click', () => this._activateUltraWide());
     this.el.btnUltraWide.addEventListener('click', () => this._activateUltraWide());
@@ -1062,11 +1098,38 @@ class PickleVisionApp {
       btn.classList.toggle('active', btn.dataset.coverage === mode);
     }
     this.el.sliderNetOffset.disabled = mode !== 'full';
+    if (resetQuad) {
+      this.el.sliderNetOffset.value = '0';
+      this.el.valNetOffset.textContent = '0%';
+    }
     this._savePrefs();
+  }
+
+  _setEditInnerLines(enabled, notify = true) {
+    this.editInnerLines = Boolean(enabled);
+    if (this.editInnerLines && this.calibrationLocked) {
+      this.calibrationLocked = false;
+      this.el.btnLockQuad.classList.remove('active');
+      this.el.btnLockQuad.textContent = '🔓 拖曳校準球場 4 角';
+      this.el.btnHudLockQuad.textContent = '🔓';
+    }
+    this.el.btnEditInnerLines.classList.toggle('active', this.editInnerLines);
+    this.el.btnEditInnerLines.textContent = this.editInnerLines ? '🎛️ 內線微調中' : '🎛️ 微調內線';
+    this.el.btnHudEditInner.classList.toggle('active', this.editInnerLines);
+    this.el.btnResetInnerLines.hidden = !this.editInnerLines;
+
+    if (notify && this.editInnerLines) {
+      const hint =
+        this.vision.config.coverageMode === 'full'
+          ? '已開啟內線微調：可拖曳「網頂/網底、左廚/右廚、左中/右中」對齊球場實線'
+          : '已開啟半場內線微調：可拖曳「廚房線、發球中線」對齊球場實線';
+      this._showToast(hint, false);
+    }
   }
 
   _bindOverlayPointerEvents() {
     const canvas = this.el.overlayCanvas;
+    const outerKeys = new Set(['tl', 'tr', 'br', 'bl']);
 
     const getNormalizedPos = (e) => {
       const rect = canvas.getBoundingClientRect();
@@ -1096,9 +1159,24 @@ class PickleVisionApp {
 
       if (this.calibrationLocked) return;
 
-      const q = this.vision.courtQuad;
       let nearest = null;
-      let nearestDist = 38;
+      let nearestDist = 40;
+
+      // Check inner handles first when inner-line calibration mode is active
+      if (this.editInnerLines) {
+        const innerHandles = this.vision.getInnerHandles();
+        for (const ih of innerHandles) {
+          const px = ih.pt.x * rect.width;
+          const py = ih.pt.y * rect.height;
+          const d = Math.hypot(e.clientX - rect.left - px, e.clientY - rect.top - py);
+          if (d < nearestDist) {
+            nearestDist = d;
+            nearest = ih.key;
+          }
+        }
+      }
+
+      const q = this.vision.courtQuad;
       for (const key of ['tl', 'tr', 'br', 'bl']) {
         const px = q[key].x * rect.width;
         const py = q[key].y * rect.height;
@@ -1118,7 +1196,14 @@ class PickleVisionApp {
     canvas.addEventListener('pointermove', (e) => {
       if (!this.activeDragHandle) return;
       const { x, y } = getNormalizedPos(e);
-      this.vision.courtQuad[this.activeDragHandle] = { x, y };
+      if (outerKeys.has(this.activeDragHandle)) {
+        this.vision.courtQuad[this.activeDragHandle] = { x, y };
+      } else {
+        this.vision.updateInnerHandle(this.activeDragHandle, { x, y });
+        const netPct = Math.round(this.vision.config.netOffset * 100);
+        this.el.sliderNetOffset.value = String(netPct);
+        this.el.valNetOffset.textContent = `${netPct > 0 ? '+' : ''}${netPct}%`;
+      }
     });
 
     const endDrag = (e) => {
@@ -1145,6 +1230,7 @@ class PickleVisionApp {
     this.el.sliderNetOffset.disabled = (cfg.coverageMode || 'full') !== 'full';
 
     this.el.chkAutoLandscape.checked = this.autoLandscape;
+    this.el.chkServiceHighlight.checked = this.showServiceHighlight;
     this.el.chkBallTrack.checked = cfg.ballTrackingEnabled;
     this.el.chkGesture.checked = cfg.gestureEnabled;
     this.el.chkHighResRoi.checked = cfg.highResRoiEnabled !== false;
@@ -2251,9 +2337,13 @@ class PickleVisionApp {
         this.vision.processFrame(frameSource, nowMs);
       }
 
-      const snap = this.engine.getSnapshot();
+      const snap =
+        (this.sync.role === 'left_half' || this.sync.role === 'right_half') && this.lastRemoteSnap
+          ? this.lastRemoteSnap
+          : this.engine.getSnapshot();
       const leftTeam = snap.teams[snap.sides.left];
       const rightTeam = snap.teams[snap.sides.right];
+      const servingCourtSide = snap.sides.left === snap.servingTeam ? 'left' : 'right';
 
       this.vision.renderOverlay(
         this.overlayCtx,
@@ -2265,8 +2355,13 @@ class PickleVisionApp {
           leftColor: leftTeam.color,
           rightColor: rightTeam.color,
           calibrationLocked: this.calibrationLocked,
+          editInnerLines: this.editInnerLines,
           activeHandle: this.activeDragHandle,
           eyedropperMode: this.eyedropperMode,
+          showServiceHighlight: this.showServiceHighlight,
+          servingCourtSide,
+          serviceParity: snap.serviceCourt?.parity || 'even',
+          matchEnded: Boolean(snap.winner),
         }
       );
 

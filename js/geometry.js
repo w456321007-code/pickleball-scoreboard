@@ -1,5 +1,5 @@
 /**
- * PickleVision Court Geometry, Projective Homography & Color Utilities
+ * PickleVision Court Geometry, Projective Homography, Adjustable Inner Lines & Color Utilities
  * Pure ES module with zero DOM dependencies (runs in Browser & Node.js).
  *
  * Official USA Pickleball Court Dimensions:
@@ -52,9 +52,60 @@ export function getDefaultQuadForCoverage(coverageMode = 'full') {
   return cloneQuad(DEFAULT_COURT_QUAD);
 }
 
+/**
+ * Default inner court lines in canonical court UV space [0,1]x[0,1].
+ * Storing inner lines in UV space ensures they track perspective automatically when outer corners move.
+ */
+export function getDefaultInnerLines(coverageMode = 'full') {
+  if (coverageMode === 'left_half') {
+    return {
+      netTopU: 1.0,
+      netBottomU: 1.0,
+      leftKitchenU: 1 - 7 / 22,
+      rightKitchenU: 1.0,
+      leftServiceMidV: 0.5,
+      rightServiceMidV: 0.5,
+    };
+  }
+  if (coverageMode === 'right_half') {
+    return {
+      netTopU: 0.0,
+      netBottomU: 0.0,
+      leftKitchenU: 0.0,
+      rightKitchenU: 7 / 22,
+      leftServiceMidV: 0.5,
+      rightServiceMidV: 0.5,
+    };
+  }
+  return {
+    netTopU: 0.5,
+    netBottomU: 0.5,
+    leftKitchenU: 0.5 - 7 / 44,
+    rightKitchenU: 0.5 + 7 / 44,
+    leftServiceMidV: 0.5,
+    rightServiceMidV: 0.5,
+  };
+}
+
+export function cloneInnerLines(lines, coverageMode = 'full') {
+  const def = getDefaultInnerLines(coverageMode);
+  if (!lines || typeof lines !== 'object') return def;
+  return {
+    netTopU: typeof lines.netTopU === 'number' ? lines.netTopU : def.netTopU,
+    netBottomU: typeof lines.netBottomU === 'number' ? lines.netBottomU : def.netBottomU,
+    leftKitchenU: typeof lines.leftKitchenU === 'number' ? lines.leftKitchenU : def.leftKitchenU,
+    rightKitchenU: typeof lines.rightKitchenU === 'number' ? lines.rightKitchenU : def.rightKitchenU,
+    leftServiceMidV: typeof lines.leftServiceMidV === 'number' ? lines.leftServiceMidV : def.leftServiceMidV,
+    rightServiceMidV: typeof lines.rightServiceMidV === 'number' ? lines.rightServiceMidV : def.rightServiceMidV,
+  };
+}
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
 /* ==========================================================================
    3x3 Projective Homography (DLT Solver via Gaussian Elimination)
-   Maps between Screen normalized coords (x, y) and Canonical Court coords (u, v) in [0,1]x[0,1]
    ========================================================================== */
 
 function solveLinear8(A, b) {
@@ -62,7 +113,6 @@ function solveLinear8(A, b) {
   const M = A.map((row, i) => [...row, b[i]]);
 
   for (let col = 0; col < n; col++) {
-    // Partial pivoting
     let maxRow = col;
     let maxVal = Math.abs(M[col][col]);
     for (let r = col + 1; r < n; r++) {
@@ -95,10 +145,6 @@ function solveLinear8(A, b) {
   return M.map((row) => row[n]);
 }
 
-/**
- * Compute 3x3 homography H mapping 4 source points -> 4 destination points.
- * Returns flat 9-element Float64Array [h0..h7, 1], or null if degenerate.
- */
 export function computeHomography(srcPts, dstPts) {
   const A = [];
   const b = [];
@@ -135,9 +181,6 @@ const UNIT_SQUARE = [
   { x: 0, y: 1 }, // bl
 ];
 
-/**
- * Build both forward (screen -> court UV) and inverse (court UV -> screen) homographies for a quad.
- */
 export function buildCourtHomography(quad) {
   const screenPts = [quad.tl, quad.tr, quad.br, quad.bl];
   const screenToCourt = computeHomography(screenPts, UNIT_SQUARE);
@@ -145,9 +188,6 @@ export function buildCourtHomography(quad) {
   return { screenToCourt, courtToScreen };
 }
 
-/**
- * Project a screen point into canonical court UV [0,1]x[0,1] and physical centimeters.
- */
 export function screenToCourtMetric(point, quad, coverageMode = 'full', cachedH = null) {
   const H = cachedH?.screenToCourt || buildCourtHomography(quad).screenToCourt;
   if (!H) return null;
@@ -167,10 +207,26 @@ export function screenToCourtMetric(point, quad, coverageMode = 'full', cachedH 
   };
 }
 
+function projectUVPoint(quad, u, v, invH) {
+  if (invH) {
+    const p = applyHomography(invH, { x: u, y: v });
+    if (p) return p;
+  }
+  // Bilinear fallback if homography is degenerate
+  const topX = quad.tl.x + (quad.tr.x - quad.tl.x) * u;
+  const topY = quad.tl.y + (quad.tr.y - quad.tl.y) * u;
+  const botX = quad.bl.x + (quad.br.x - quad.bl.x) * u;
+  const botY = quad.bl.y + (quad.br.y - quad.bl.y) * u;
+  return {
+    x: topX + (botX - topX) * v,
+    y: topY + (botY - topY) * v,
+  };
+}
+
 /**
- * Compute court net line endpoints using true projective homography (falls back to linear if degenerate).
+ * Compute court net line endpoints using innerLines (supports angled net calibration) or legacy netOffset.
  */
-export function getNetMidline(quad, offset = 0, coverageMode = 'full', cachedH = null) {
+export function getNetMidline(quad, offset = 0, coverageMode = 'full', cachedH = null, innerLines = null) {
   if (coverageMode === 'left_half') {
     return {
       top: { x: quad.tr.x, y: quad.tr.y },
@@ -184,62 +240,230 @@ export function getNetMidline(quad, offset = 0, coverageMode = 'full', cachedH =
     };
   }
 
-  const t = Math.max(0.2, Math.min(0.8, 0.5 + offset));
+  const uTop = clamp((innerLines ? innerLines.netTopU : 0.5) + offset, 0.2, 0.8);
+  const uBot = clamp((innerLines ? innerLines.netBottomU : 0.5) + offset, 0.2, 0.8);
   const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
-  if (invH) {
-    const top = applyHomography(invH, { x: t, y: 0 });
-    const bottom = applyHomography(invH, { x: t, y: 1 });
-    if (top && bottom) return { top, bottom };
-  }
 
   return {
-    top: {
-      x: quad.tl.x + (quad.tr.x - quad.tl.x) * t,
-      y: quad.tl.y + (quad.tr.y - quad.tl.y) * t,
-    },
-    bottom: {
-      x: quad.bl.x + (quad.br.x - quad.bl.x) * t,
-      y: quad.bl.y + (quad.br.y - quad.bl.y) * t,
-    },
+    top: projectUVPoint(quad, uTop, 0, invH),
+    bottom: projectUVPoint(quad, uBot, 1, invH),
   };
 }
 
 /**
- * Compute Non-Volley Zone (Kitchen) lines via projective homography so perspective foreshortening is accurate.
+ * Compute Non-Volley Zone (Kitchen) lines via projective homography & adjustable innerLines.
  */
-export function getKitchenLines(quad, netOffset = 0, coverageMode = 'full', cachedH = null) {
+export function getKitchenLines(quad, netOffset = 0, coverageMode = 'full', cachedH = null, innerLines = null) {
   const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
-  const projectLine = (u) => {
-    if (invH) {
-      const top = applyHomography(invH, { x: u, y: 0 });
-      const bottom = applyHomography(invH, { x: u, y: 1 });
-      if (top && bottom) return { top, bottom };
-    }
-    return {
-      top: {
-        x: quad.tl.x + (quad.tr.x - quad.tl.x) * u,
-        y: quad.tl.y + (quad.tr.y - quad.tl.y) * u,
-      },
-      bottom: {
-        x: quad.bl.x + (quad.br.x - quad.bl.x) * u,
-        y: quad.bl.y + (quad.br.y - quad.bl.y) * u,
-      },
-    };
-  };
+  const projectLine = (u) => ({
+    top: projectUVPoint(quad, u, 0, invH),
+    bottom: projectUVPoint(quad, u, 1, invH),
+  });
 
   if (coverageMode === 'left_half') {
-    return { left: projectLine(1 - 7 / 22), right: null };
+    const u = clamp(innerLines ? innerLines.leftKitchenU : 1 - 7 / 22, 0.1, 0.94);
+    return { left: projectLine(u), right: null };
   }
   if (coverageMode === 'right_half') {
-    return { left: null, right: projectLine(7 / 22) };
+    const u = clamp(innerLines ? innerLines.rightKitchenU : 7 / 22, 0.06, 0.9);
+    return { left: null, right: projectLine(u) };
   }
 
-  const tNet = Math.max(0.2, Math.min(0.8, 0.5 + netOffset));
-  const halfKitchen = 0.5 * (7 / 22);
+  const uLeft = clamp(
+    (innerLines ? innerLines.leftKitchenU : 0.5 - 7 / 44) + netOffset,
+    0.05,
+    0.78
+  );
+  const uRight = clamp(
+    (innerLines ? innerLines.rightKitchenU : 0.5 + 7 / 44) + netOffset,
+    0.22,
+    0.95
+  );
+
   return {
-    left: projectLine(Math.max(0.05, tNet - halfKitchen)),
-    right: projectLine(Math.min(0.95, tNet + halfKitchen)),
+    left: projectLine(uLeft),
+    right: projectLine(uRight),
   };
+}
+
+/**
+ * Compute Left & Right Service Centerlines (dividing each service court into Even/Odd boxes).
+ */
+export function getServiceCenterlines(quad, netOffset = 0, coverageMode = 'full', cachedH = null, innerLines = null) {
+  const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
+  const lines = cloneInnerLines(innerLines, coverageMode);
+
+  let left = null;
+  let right = null;
+
+  if (coverageMode === 'full' || coverageMode === 'left_half') {
+    const uEnd = clamp(lines.leftKitchenU + (coverageMode === 'full' ? netOffset : 0), 0.08, 0.94);
+    const v = clamp(lines.leftServiceMidV, 0.15, 0.85);
+    left = {
+      start: projectUVPoint(quad, 0, v, invH),
+      end: projectUVPoint(quad, uEnd, v, invH),
+    };
+  }
+
+  if (coverageMode === 'full' || coverageMode === 'right_half') {
+    const uStart = clamp(lines.rightKitchenU + (coverageMode === 'full' ? netOffset : 0), 0.06, 0.92);
+    const v = clamp(lines.rightServiceMidV, 0.15, 0.85);
+    right = {
+      start: projectUVPoint(quad, uStart, v, invH),
+      end: projectUVPoint(quad, 1, v, invH),
+    };
+  }
+
+  return { left, right };
+}
+
+/**
+ * Return screen-space draggable handle definitions for Inner Line Calibration mode.
+ */
+export function getInnerLineHandles(quad, innerLines, coverageMode = 'full', cachedH = null, netOffset = 0) {
+  const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
+  const lines = cloneInnerLines(innerLines, coverageMode);
+  const off = coverageMode === 'full' ? netOffset : 0;
+  const handles = [];
+
+  if (coverageMode === 'full') {
+    handles.push(
+      {
+        key: 'netTop',
+        label: '網頂',
+        color: '#ffffff',
+        pt: projectUVPoint(quad, clamp(lines.netTopU + off, 0.2, 0.8), 0.04, invH),
+      },
+      {
+        key: 'netBottom',
+        label: '網底',
+        color: '#ffffff',
+        pt: projectUVPoint(quad, clamp(lines.netBottomU + off, 0.2, 0.8), 0.96, invH),
+      }
+    );
+  }
+
+  if (coverageMode === 'full' || coverageMode === 'left_half') {
+    const lkU = clamp(lines.leftKitchenU + off, 0.08, 0.92);
+    handles.push(
+      {
+        key: 'leftKitchen',
+        label: '左廚',
+        color: '#38bdf8',
+        pt: projectUVPoint(quad, lkU, 0.5, invH),
+      },
+      {
+        key: 'leftServiceMid',
+        label: '左中',
+        color: '#93c5fd',
+        pt: projectUVPoint(quad, lkU * 0.5, clamp(lines.leftServiceMidV, 0.15, 0.85), invH),
+      }
+    );
+  }
+
+  if (coverageMode === 'full' || coverageMode === 'right_half') {
+    const rkU = clamp(lines.rightKitchenU + off, 0.08, 0.92);
+    handles.push(
+      {
+        key: 'rightKitchen',
+        label: '右廚',
+        color: '#fb923c',
+        pt: projectUVPoint(quad, rkU, 0.5, invH),
+      },
+      {
+        key: 'rightServiceMid',
+        label: '右中',
+        color: '#fdba74',
+        pt: projectUVPoint(quad, (rkU + 1) * 0.5, clamp(lines.rightServiceMidV, 0.15, 0.85), invH),
+      }
+    );
+  }
+
+  return handles;
+}
+
+/**
+ * Update innerLines safely from a dragged screen coordinate (nx, ny) projected into canonical UV.
+ */
+export function updateInnerLineFromScreen(handleKey, screenPt, quad, innerLines, coverageMode = 'full', cachedH = null) {
+  const H = cachedH?.screenToCourt || buildCourtHomography(quad).screenToCourt;
+  if (!H) return cloneInnerLines(innerLines, coverageMode);
+  const uv = applyHomography(H, screenPt);
+  if (!uv) return cloneInnerLines(innerLines, coverageMode);
+
+  const next = cloneInnerLines(innerLines, coverageMode);
+  const minGap = 0.05;
+
+  if (handleKey === 'netTop' && coverageMode === 'full') {
+    next.netTopU = clamp(uv.x, 0.22, 0.78);
+    if (next.leftKitchenU > next.netTopU - minGap) next.leftKitchenU = Math.max(0.08, next.netTopU - minGap);
+    if (next.rightKitchenU < next.netTopU + minGap) next.rightKitchenU = Math.min(0.92, next.netTopU + minGap);
+  } else if (handleKey === 'netBottom' && coverageMode === 'full') {
+    next.netBottomU = clamp(uv.x, 0.22, 0.78);
+    if (next.leftKitchenU > next.netBottomU - minGap) next.leftKitchenU = Math.max(0.08, next.netBottomU - minGap);
+    if (next.rightKitchenU < next.netBottomU + minGap) next.rightKitchenU = Math.min(0.92, next.netBottomU + minGap);
+  } else if (handleKey === 'leftKitchen') {
+    const maxU = coverageMode === 'left_half' ? 0.92 : Math.min(next.netTopU, next.netBottomU) - minGap;
+    next.leftKitchenU = clamp(uv.x, 0.08, Math.max(0.1, maxU));
+  } else if (handleKey === 'rightKitchen') {
+    const minU = coverageMode === 'right_half' ? 0.08 : Math.max(next.netTopU, next.netBottomU) + minGap;
+    next.rightKitchenU = clamp(uv.x, Math.min(0.9, minU), 0.92);
+  } else if (handleKey === 'leftServiceMid') {
+    next.leftServiceMidV = clamp(uv.y, 0.15, 0.85);
+  } else if (handleKey === 'rightServiceMid') {
+    next.rightServiceMidV = clamp(uv.y, 0.15, 0.85);
+  }
+
+  return next;
+}
+
+/**
+ * Compute perspective-projected polygons for the active Serving Box & Diagonal Target Receiving Box.
+ * Sideline view convention:
+ * - Left player faces Right (+u): Right/Even box = Bottom (v in [midV, 1]), Left/Odd box = Top (v in [0, midV])
+ * - Right player faces Left (-u): Right/Even box = Top (v in [0, midV]), Left/Odd box = Bottom (v in [midV, 1])
+ */
+export function getServiceHighlightPolygons(
+  quad,
+  innerLines,
+  coverageMode = 'full',
+  servingCourtSide = 'left',
+  parity = 'even',
+  cachedH = null,
+  netOffset = 0
+) {
+  const invH = cachedH?.courtToScreen || buildCourtHomography(quad).courtToScreen;
+  const lines = cloneInnerLines(innerLines, coverageMode);
+  const off = coverageMode === 'full' ? netOffset : 0;
+  const isEven = parity !== 'odd';
+
+  const makeQuad = (u0, u1, v0, v1) => [
+    projectUVPoint(quad, u0, v0, invH),
+    projectUVPoint(quad, u1, v0, invH),
+    projectUVPoint(quad, u1, v1, invH),
+    projectUVPoint(quad, u0, v1, invH),
+  ];
+
+  const lkU = clamp(lines.leftKitchenU + off, 0.08, 0.92);
+  const rkU = clamp(lines.rightKitchenU + off, 0.08, 0.92);
+  const lmV = clamp(lines.leftServiceMidV, 0.15, 0.85);
+  const rmV = clamp(lines.rightServiceMidV, 0.15, 0.85);
+
+  const leftBox = isEven ? makeQuad(0, lkU, lmV, 1) : makeQuad(0, lkU, 0, lmV);
+  const rightBox = isEven ? makeQuad(rkU, 1, 0, rmV) : makeQuad(rkU, 1, rmV, 1);
+
+  let serverBox = null;
+  let targetBox = null;
+
+  if (servingCourtSide === 'left') {
+    if (coverageMode === 'full' || coverageMode === 'left_half') serverBox = leftBox;
+    if (coverageMode === 'full' || coverageMode === 'right_half') targetBox = rightBox;
+  } else {
+    if (coverageMode === 'full' || coverageMode === 'right_half') serverBox = rightBox;
+    if (coverageMode === 'full' || coverageMode === 'left_half') targetBox = leftBox;
+  }
+
+  return { serverBox, targetBox };
 }
 
 export function pointToSegmentDistance(p, a, b) {
@@ -253,9 +477,6 @@ export function pointToSegmentDistance(p, a, b) {
   return Math.hypot(p.x - px, p.y - py);
 }
 
-/**
- * Ray-casting point-in-polygon check (touching line = IN).
- */
 export function isPointInCourt(point, quad, lineTolerance = 0.004) {
   const poly = [quad.tl, quad.tr, quad.br, quad.bl];
 
@@ -293,8 +514,15 @@ export function distanceOutsideCourt(point, quad) {
   return minDist;
 }
 
-export function getPointCourtSide(point, quad, netOffset = 0, coverageMode = 'full', cachedH = null) {
-  const net = getNetMidline(quad, netOffset, coverageMode, cachedH);
+export function getPointCourtSide(
+  point,
+  quad,
+  netOffset = 0,
+  coverageMode = 'full',
+  cachedH = null,
+  innerLines = null
+) {
+  const net = getNetMidline(quad, netOffset, coverageMode, cachedH, innerLines);
   const dx = net.bottom.x - net.top.x;
   const dy = net.bottom.y - net.top.y;
   const cross = dx * (point.y - net.top.y) - dy * (point.x - net.top.x);
@@ -302,9 +530,7 @@ export function getPointCourtSide(point, quad, netOffset = 0, coverageMode = 'fu
 }
 
 /**
- * Classify a bounce point using Projective Homography metric court coordinates.
- * Returns IN/OUT status, physical margin in centimeters (positive = inside, negative = outside),
- * and across-net filtering in split half-court modes.
+ * Classify a bounce point using Projective Homography metric coordinates & calibrated inner lines.
  */
 export function classifyBounce(
   point,
@@ -312,34 +538,45 @@ export function classifyBounce(
   netOffset = 0,
   outMaxMargin = 0.25,
   coverageMode = 'full',
-  cachedH = null
+  cachedH = null,
+  innerLines = null
 ) {
-  const side = getPointCourtSide(point, quad, netOffset, coverageMode, cachedH);
+  const side = getPointCourtSide(point, quad, netOffset, coverageMode, cachedH, innerLines);
 
   if (coverageMode === 'left_half' && side === 'right') {
-    return { isIn: false, isOut: false, ignored: true, acrossNet: true, side, distOut: 0, marginCm: 0 };
+    return { isIn: false, isOut: false, ignored: true, acrossNet: true, inKitchen: false, side, distOut: 0, marginCm: 0 };
   }
   if (coverageMode === 'right_half' && side === 'left') {
-    return { isIn: false, isOut: false, ignored: true, acrossNet: true, side, distOut: 0, marginCm: 0 };
+    return { isIn: false, isOut: false, ignored: true, acrossNet: true, inKitchen: false, side, distOut: 0, marginCm: 0 };
   }
 
   const metric = screenToCourtMetric(point, quad, coverageMode, cachedH);
   const distOutScreen = distanceOutsideCourt(point, quad);
+  const lines = cloneInnerLines(innerLines, coverageMode);
+  const off = coverageMode === 'full' ? netOffset : 0;
 
   let isIn;
   let marginCm = 0;
+  let inKitchen = false;
 
   if (metric) {
-    // Distance inside each boundary in cm (negative means outside that edge)
     const dLeft = metric.xCm;
     const dRight = metric.lengthCm - metric.xCm;
     const dTop = metric.yCm;
     const dBottom = metric.widthCm - metric.yCm;
 
-    // Signed distance to nearest perimeter line (positive = IN, negative = OUT)
     marginCm = Math.min(dLeft, dRight, dTop, dBottom);
-    // Official rule: ball touching the line (within ball radius tolerance) is IN!
     isIn = marginCm >= -BALL_LINE_TOLERANCE_CM;
+
+    if (isIn) {
+      if (coverageMode === 'full') {
+        inKitchen = metric.u >= lines.leftKitchenU + off && metric.u <= lines.rightKitchenU + off;
+      } else if (coverageMode === 'left_half') {
+        inKitchen = metric.u >= lines.leftKitchenU;
+      } else if (coverageMode === 'right_half') {
+        inKitchen = metric.u <= lines.rightKitchenU;
+      }
+    }
   } else {
     isIn = isPointInCourt(point, quad);
   }
@@ -351,6 +588,7 @@ export function classifyBounce(
     isOut: isValidOut,
     ignored: !isIn && !isValidOut,
     acrossNet: false,
+    inKitchen,
     side: coverageMode === 'left_half' ? 'left' : coverageMode === 'right_half' ? 'right' : side,
     distOut: isIn ? 0 : distOutScreen,
     marginCm: Math.round(marginCm),

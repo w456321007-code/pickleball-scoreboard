@@ -2224,6 +2224,12 @@ input[type="range"].hue-slider {
   transform: scale(0.96);
 }
 
+.hud-btn.active {
+  background: rgba(200, 241, 53, 0.24);
+  border-color: rgba(200, 241, 53, 0.72);
+  color: var(--accent-lime);
+}
+
 .hud-btn-left {
   background: rgba(59, 158, 255, 0.85);
   border-color: transparent;

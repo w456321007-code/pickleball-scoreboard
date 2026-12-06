@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_COURT_QUAD,
   getDefaultQuadForCoverage,
+  getDefaultInnerLines,
+  getInnerLineHandles,
+  updateInnerLineFromScreen,
+  getServiceHighlightPolygons,
   buildCourtHomography,
   applyHomography,
   screenToCourtMetric,
@@ -92,6 +96,53 @@ describe('Court Geometry, Projective Homography & Bounce Classification', () => 
     const acrossRight = classifyBounce({ x: 0.04, y: 0.55 }, rightQuad, 0, 0.25, 'right_half');
     assert.equal(acrossRight.ignored, true);
     assert.equal(acrossRight.acrossNet, true);
+  });
+
+  it('supports adjustable inner lines (angled net, custom kitchens, service centerlines) and detects NVZ kitchen bounces', () => {
+    const H = buildCourtHomography(DEFAULT_COURT_QUAD);
+    let inner = getDefaultInnerLines('full');
+
+    // Drag leftKitchen line further left to u=0.25 and check kitchen classification
+    const targetKitchenPt = applyHomography(H.courtToScreen, { x: 0.25, y: 0.5 });
+    inner = updateInnerLineFromScreen('leftKitchen', targetKitchenPt, DEFAULT_COURT_QUAD, inner, 'full', H);
+    assert.ok(Math.abs(inner.leftKitchenU - 0.25) < 0.01);
+
+    // Bounce at u=0.30 (now inside expanded kitchen) -> inKitchen = true
+    const inKitPt = applyHomography(H.courtToScreen, { x: 0.30, y: 0.5 });
+    const kitRes = classifyBounce(inKitPt, DEFAULT_COURT_QUAD, 0, 0.25, 'full', H, inner);
+    assert.equal(kitRes.isIn, true);
+    assert.equal(kitRes.inKitchen, true);
+
+    // Bounce at u=0.15 (behind kitchen in service court) -> inKitchen = false
+    const backPt = applyHomography(H.courtToScreen, { x: 0.15, y: 0.5 });
+    const backRes = classifyBounce(backPt, DEFAULT_COURT_QUAD, 0, 0.25, 'full', H, inner);
+    assert.equal(backRes.isIn, true);
+    assert.equal(backRes.inKitchen, false);
+
+    // Verify 6 handles in full mode and 2 handles in left_half mode
+    assert.equal(getInnerLineHandles(DEFAULT_COURT_QUAD, inner, 'full', H).length, 6);
+    assert.equal(getInnerLineHandles(DEFAULT_COURT_QUAD, getDefaultInnerLines('left_half'), 'left_half', H).length, 2);
+  });
+
+  it('computes cross-court diagonal service box highlight polygons accurately', () => {
+    const H = buildCourtHomography(DEFAULT_COURT_QUAD);
+    const inner = getDefaultInnerLines('full');
+
+    // Left serving from Even (Right = bottom-left) -> diagonal target is Top-Right!
+    const evenPolys = getServiceHighlightPolygons(DEFAULT_COURT_QUAD, inner, 'full', 'left', 'even', H);
+    assert.equal(evenPolys.serverBox.length, 4);
+    assert.equal(evenPolys.targetBox.length, 4);
+
+    // Server box centroid should be on bottom-left (y > midY, x < 0.5)
+    const sAvgY = evenPolys.serverBox.reduce((a, p) => a + p.y, 0) / 4;
+    const tAvgY = evenPolys.targetBox.reduce((a, p) => a + p.y, 0) / 4;
+    assert.ok(sAvgY > tAvgY, 'Even left server box (bottom-left) must be below diagonal target box (top-right)');
+
+    // Odd left server box (top-left) -> diagonal target is bottom-right!
+    const oddPolys = getServiceHighlightPolygons(DEFAULT_COURT_QUAD, inner, 'full', 'left', 'odd', H);
+    const osAvgY = oddPolys.serverBox.reduce((a, p) => a + p.y, 0) / 4;
+    const otAvgY = oddPolys.targetBox.reduce((a, p) => a + p.y, 0) / 4;
+    assert.ok(osAvgY < otAvgY, 'Odd left server box (top-left) must be above diagonal target box (bottom-right)');
   });
 
   it('converts optic yellow-green pickleball RGB to expected HSV range', () => {

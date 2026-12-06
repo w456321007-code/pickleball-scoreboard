@@ -22,10 +22,16 @@ import {
   VALID_COVERAGE_MODES,
   cloneQuad,
   getDefaultQuadForCoverage,
+  getDefaultInnerLines,
+  cloneInnerLines,
   buildCourtHomography,
   classifyBounce,
   getNetMidline,
   getKitchenLines,
+  getServiceCenterlines,
+  getInnerLineHandles,
+  updateInnerLineFromScreen,
+  getServiceHighlightPolygons,
   getPointCourtSide,
   rgbToHsv,
   hueDistance,
@@ -117,8 +123,9 @@ export class VisionEngine {
       netOffset: 0,
     };
 
-    // Court calibration quad & cached 3x3 Projective Homography
+    // Court calibration quad, adjustable inner lines & cached 3x3 Projective Homography
     this.courtQuad = cloneQuad(DEFAULT_COURT_QUAD);
+    this.innerLines = getDefaultInnerLines('full');
     this._quadSig = '';
     this._cachedH = null;
 
@@ -182,7 +189,10 @@ export class VisionEngine {
     this.config.coverageMode = valid;
     if (resetQuad) {
       this.courtQuad = getDefaultQuadForCoverage(valid);
+      this.innerLines = getDefaultInnerLines(valid);
       this.config.netOffset = 0;
+    } else {
+      this.innerLines = cloneInnerLines(this.innerLines, valid);
     }
     this._quadSig = '';
     this.resetTrackingState();
@@ -193,8 +203,48 @@ export class VisionEngine {
     Object.assign(this.config, partial);
   }
 
+  setInnerLines(lines) {
+    this.innerLines = cloneInnerLines(lines, this.config.coverageMode);
+  }
+
+  resetInnerLines() {
+    this.innerLines = getDefaultInnerLines(this.config.coverageMode);
+    this.config.netOffset = 0;
+  }
+
+  getInnerHandles() {
+    return getInnerLineHandles(
+      this.courtQuad,
+      this.innerLines,
+      this.config.coverageMode,
+      this._getHomography(),
+      this.config.netOffset
+    );
+  }
+
+  updateInnerHandle(handleKey, screenPt) {
+    // Absorb any slider netOffset into innerLines directly when dragging handles so there is no double offset
+    if (this.config.coverageMode === 'full' && this.config.netOffset !== 0) {
+      const off = this.config.netOffset;
+      this.innerLines.netTopU += off;
+      this.innerLines.netBottomU += off;
+      this.innerLines.leftKitchenU += off;
+      this.innerLines.rightKitchenU += off;
+      this.config.netOffset = 0;
+    }
+    this.innerLines = updateInnerLineFromScreen(
+      handleKey,
+      screenPt,
+      this.courtQuad,
+      this.innerLines,
+      this.config.coverageMode,
+      this._getHomography()
+    );
+  }
+
   resetCourtQuad() {
     this.courtQuad = getDefaultQuadForCoverage(this.config.coverageMode);
+    this.innerLines = getDefaultInnerLines(this.config.coverageMode);
     this.config.netOffset = 0;
     this._quadSig = '';
   }
@@ -749,14 +799,22 @@ export class VisionEngine {
       };
 
       const H = this._getHomography();
-      const currSide = getPointCourtSide(sample, this.courtQuad, this.config.netOffset, coverageMode, H);
+      const currSide = getPointCourtSide(
+        sample,
+        this.courtQuad,
+        this.config.netOffset,
+        coverageMode,
+        H,
+        this.innerLines
+      );
       if (this.lastBall) {
         const prevSide = getPointCourtSide(
           this.lastBall,
           this.courtQuad,
           this.config.netOffset,
           coverageMode,
-          H
+          H,
+          this.innerLines
         );
         if (prevSide !== currSide) {
           this.ballOriginSide = prevSide;
@@ -864,12 +922,13 @@ export class VisionEngine {
       this.config.netOffset,
       0.28,
       this.config.coverageMode,
-      H
+      H,
+      this.innerLines
     );
     if (result.ignored) return;
 
     const marginAbs = Math.abs(result.marginCm || 0);
-    const marginTag = result.isIn ? `IN` : `OUT ${marginAbs}cm`;
+    const marginTag = result.isIn ? (result.inKitchen ? 'IN · 廚房' : 'IN') : `OUT ${marginAbs}cm`;
 
     this.bounceMarkers.push({
       x: impact.x,
@@ -1091,8 +1150,13 @@ export class VisionEngine {
       leftColor = '#3b9eff',
       rightColor = '#ff7a2f',
       calibrationLocked = false,
+      editInnerLines = false,
       activeHandle = null,
       eyedropperMode = false,
+      showServiceHighlight = true,
+      servingCourtSide = 'left',
+      serviceParity = 'even',
+      matchEnded = false,
     } = options;
 
     const nowSec = performance.now() / 1000;
@@ -1107,7 +1171,7 @@ export class VisionEngine {
       ctx.restore();
     }
 
-    // 1. Court 4-Corner Calibration Quad + Projective Kitchen + Net Line
+    // 1. Court 4-Corner Calibration Quad + Service Box Highlights + Adjustable Inner Lines
     const q = this.courtQuad;
     const pts = {
       tl: { x: q.tl.x * width, y: q.tl.y * height },
@@ -1128,30 +1192,116 @@ export class VisionEngine {
         ? 'rgba(59, 158, 255, 0.08)'
         : coverageMode === 'right_half'
           ? 'rgba(255, 122, 47, 0.08)'
-          : 'rgba(200, 241, 53, 0.06)';
+          : 'rgba(200, 241, 53, 0.05)';
     ctx.fill();
+
+    // Active Service Box & Cross-Court Target Box Highlighting
+    if (showServiceHighlight && !matchEnded) {
+      const { serverBox, targetBox } = getServiceHighlightPolygons(
+        q,
+        this.innerLines,
+        coverageMode,
+        servingCourtSide,
+        serviceParity,
+        H,
+        this.config.netOffset
+      );
+      const serveColor = servingCourtSide === 'left' ? leftColor : rightColor;
+      const drawHighlightQuad = (poly, fillStyle, strokeStyle, badgeText) => {
+        if (!poly || poly.length !== 4) return;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(poly[0].x * width, poly[0].y * height);
+        ctx.lineTo(poly[1].x * width, poly[1].y * height);
+        ctx.lineTo(poly[2].x * width, poly[2].y * height);
+        ctx.lineTo(poly[3].x * width, poly[3].y * height);
+        ctx.closePath();
+        ctx.fillStyle = fillStyle;
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = strokeStyle;
+        ctx.stroke();
+
+        // High-contrast label pill at quad centroid
+        const cx = ((poly[0].x + poly[1].x + poly[2].x + poly[3].x) / 4) * width;
+        const cy = ((poly[0].y + poly[1].y + poly[2].y + poly[3].y) / 4) * height;
+        ctx.font = '700 10.5px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
+        const tw = ctx.measureText(badgeText).width + 14;
+        ctx.fillStyle = 'rgba(11, 18, 28, 0.82)';
+        this._roundRect(ctx, cx - tw / 2, cy - 10, tw, 20, 6);
+        ctx.fill();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = strokeStyle;
+        ctx.stroke();
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, cx, cy + 0.5);
+        ctx.restore();
+      };
+
+      drawHighlightQuad(
+        serverBox,
+        servingCourtSide === 'left' ? 'rgba(59, 158, 255, 0.18)' : 'rgba(255, 122, 47, 0.18)',
+        serveColor,
+        serviceParity === 'even' ? '發球位 · 偶' : '發球位 · 奇'
+      );
+      drawHighlightQuad(
+        targetBox,
+        'rgba(200, 241, 53, 0.16)',
+        '#c8f135',
+        '🎯 發球目標格'
+      );
+    }
+
+    // Outer perimeter stroke
+    ctx.beginPath();
+    ctx.moveTo(pts.tl.x, pts.tl.y);
+    ctx.lineTo(pts.tr.x, pts.tr.y);
+    ctx.lineTo(pts.br.x, pts.br.y);
+    ctx.lineTo(pts.bl.x, pts.bl.y);
+    ctx.closePath();
     ctx.lineWidth = 2.2;
     ctx.strokeStyle = calibrationLocked ? 'rgba(200, 241, 53, 0.55)' : 'rgba(200, 241, 53, 0.92)';
     ctx.stroke();
 
-    // Projective Kitchen lines
-    const kitchens = getKitchenLines(q, this.config.netOffset, coverageMode, H);
-    ctx.setLineDash([5, 6]);
-    ctx.lineWidth = 1.4;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
-    for (const kLine of [kitchens.left, kitchens.right]) {
-      if (!kLine) continue;
+    // Projective Adjustable Kitchen (NVZ) lines
+    const kitchens = getKitchenLines(q, this.config.netOffset, coverageMode, H, this.innerLines);
+    ctx.setLineDash(editInnerLines ? [7, 4] : [5, 6]);
+    ctx.lineWidth = editInnerLines ? 2.2 : 1.5;
+    for (const item of [
+      { line: kitchens.left, color: editInnerLines ? 'rgba(56, 189, 248, 0.92)' : 'rgba(255, 255, 255, 0.42)' },
+      { line: kitchens.right, color: editInnerLines ? 'rgba(251, 146, 60, 0.92)' : 'rgba(255, 255, 255, 0.42)' },
+    ]) {
+      if (!item.line) continue;
+      ctx.strokeStyle = item.color;
       ctx.beginPath();
-      ctx.moveTo(kLine.top.x * width, kLine.top.y * height);
-      ctx.lineTo(kLine.bottom.x * width, kLine.bottom.y * height);
+      ctx.moveTo(item.line.top.x * width, item.line.top.y * height);
+      ctx.lineTo(item.line.bottom.x * width, item.line.bottom.y * height);
       ctx.stroke();
     }
 
-    // Projective Net line
-    const net = getNetMidline(q, this.config.netOffset, coverageMode, H);
+    // Projective Adjustable Service Centerlines (Even/Odd divider)
+    const serviceMids = getServiceCenterlines(q, this.config.netOffset, coverageMode, H, this.innerLines);
+    ctx.setLineDash(editInnerLines ? [6, 4] : [4, 6]);
+    ctx.lineWidth = editInnerLines ? 2.0 : 1.25;
+    for (const item of [
+      { line: serviceMids.left, color: editInnerLines ? 'rgba(147, 197, 253, 0.92)' : 'rgba(255, 255, 255, 0.30)' },
+      { line: serviceMids.right, color: editInnerLines ? 'rgba(253, 186, 116, 0.92)' : 'rgba(255, 255, 255, 0.30)' },
+    ]) {
+      if (!item.line) continue;
+      ctx.strokeStyle = item.color;
+      ctx.beginPath();
+      ctx.moveTo(item.line.start.x * width, item.line.start.y * height);
+      ctx.lineTo(item.line.end.x * width, item.line.end.y * height);
+      ctx.stroke();
+    }
+
+    // Projective Adjustable Net line
+    const net = getNetMidline(q, this.config.netOffset, coverageMode, H, this.innerLines);
     ctx.setLineDash([8, 6]);
-    ctx.lineWidth = coverageMode === 'full' ? 2.2 : 3.2;
-    ctx.strokeStyle = coverageMode === 'full' ? 'rgba(255, 255, 255, 0.85)' : '#ffffff';
+    ctx.lineWidth = editInnerLines ? 2.8 : coverageMode === 'full' ? 2.2 : 3.2;
+    ctx.strokeStyle = editInnerLines ? '#ffffff' : coverageMode === 'full' ? 'rgba(255, 255, 255, 0.85)' : '#ffffff';
     ctx.beginPath();
     ctx.moveTo(net.top.x * width, net.top.y * height);
     ctx.lineTo(net.bottom.x * width, net.bottom.y * height);
@@ -1187,6 +1337,7 @@ export class VisionEngine {
     }
 
     if (!calibrationLocked) {
+      // Outer 4-corner handles
       const handleDefs = [
         { key: 'tl', label: 'TL', pt: pts.tl },
         { key: 'tr', label: 'TR', pt: pts.tr },
@@ -1209,6 +1360,31 @@ export class VisionEngine {
         ctx.textBaseline = 'middle';
         ctx.fillStyle = isHot ? '#0b121c' : '#e8f5b8';
         ctx.fillText(h.label, h.pt.x, h.pt.y + 0.5);
+      }
+
+      // Inner-Line Draggable Handles (only shown when editInnerLines mode is enabled!)
+      if (editInnerLines) {
+        const innerHandles = this.getInnerHandles();
+        for (const ih of innerHandles) {
+          const hx = ih.pt.x * width;
+          const hy = ih.pt.y * height;
+          const isHot = activeHandle === ih.key;
+          const r = isHot ? 16 : 13;
+
+          ctx.beginPath();
+          ctx.arc(hx, hy, r, 0, Math.PI * 2);
+          ctx.fillStyle = isHot ? ih.color : 'rgba(11, 18, 28, 0.9)';
+          ctx.fill();
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = ih.color;
+          ctx.stroke();
+
+          ctx.font = '700 9px -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = isHot ? '#0b121c' : '#f8fafc';
+          ctx.fillText(ih.label, hx, hy + 0.5);
+        }
       }
     }
     ctx.restore();
