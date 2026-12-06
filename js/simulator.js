@@ -146,20 +146,17 @@ export class CourtSimulator {
           ? [
               () => this.triggerBallScenario('double_bounce_left'),
               () => this.triggerBallScenario('out_left'),
-              () => this.triggerGestureScenario('left_score', 1.45),
             ]
           : this.coverageMode === 'right_half'
             ? [
                 () => this.triggerBallScenario('double_bounce_right'),
                 () => this.triggerBallScenario('out_right'),
-                () => this.triggerGestureScenario('right_score', 1.45),
               ]
             : [
                 () => this.triggerBallScenario('double_bounce_right'),
                 () => this.triggerBallScenario('out_left'),
                 () => this.triggerBallScenario('double_bounce_left'),
                 () => this.triggerBallScenario('out_right'),
-                () => this.triggerGestureScenario('left_score', 1.45),
               ];
       sequence[this.autoStep % sequence.length]();
       this.autoStep += 1;

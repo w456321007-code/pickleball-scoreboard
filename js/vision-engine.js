@@ -39,25 +39,11 @@ import {
 
 export const GESTURE_ZONES = [
   {
-    id: 'left_score',
-    label: '舉左手 · 左方贏球',
-    shortLabel: '左方得分',
-    color: '#3b9eff',
-    rect: { x: 0.025, y: 0.035, w: 0.19, h: 0.25 },
-  },
-  {
     id: 'undo',
     label: '正上方 · 手勢復原',
     shortLabel: '手勢復原',
     color: '#f59e0b',
     rect: { x: 0.405, y: 0.025, w: 0.19, h: 0.21 },
-  },
-  {
-    id: 'right_score',
-    label: '舉右手 · 右方贏球',
-    shortLabel: '右方得分',
-    color: '#ff7a2f',
-    rect: { x: 0.785, y: 0.035, w: 0.19, h: 0.25 },
   },
 ];
 
@@ -188,13 +174,6 @@ export class VisionEngine {
   }
 
   getActiveGestureZones() {
-    const mode = this.config.coverageMode;
-    if (mode === 'left_half') {
-      return GESTURE_ZONES.filter((z) => z.id === 'left_score' || z.id === 'undo');
-    }
-    if (mode === 'right_half') {
-      return GESTURE_ZONES.filter((z) => z.id === 'right_score' || z.id === 'undo');
-    }
     return GESTURE_ZONES;
   }
 
@@ -1084,15 +1063,12 @@ export class VisionEngine {
           this.onVisionEvent({
             kind: 'gesture',
             action: zone.id,
-            winnerSide: zone.id === 'left_score' ? 'left' : zone.id === 'right_score' ? 'right' : null,
+            winnerSide: null,
             coverageMode: this.config.coverageMode,
             confidence: 0.95,
             isBorderline: false,
             reason: zone.label,
-            detail:
-              zone.id === 'undo'
-                ? '偵測到正上方長按手勢 → 復原上一步'
-                : `偵測到${zone.label}（維持 ${gestureHoldSec.toFixed(1)} 秒）`,
+            detail: `偵測到正上方長按手勢（維持 ${gestureHoldSec.toFixed(1)} 秒）→ 復原上一步`,
           });
           break;
         }
@@ -1330,14 +1306,8 @@ export class VisionEngine {
         const zw = zone.rect.w * width;
         const zh = zone.rect.h * height;
 
-        const zoneColor =
-          zone.id === 'left_score' ? leftColor : zone.id === 'right_score' ? rightColor : zone.color;
-        const title =
-          zone.id === 'left_score'
-            ? `✋ ${leftTeamName}`
-            : zone.id === 'right_score'
-              ? `✋ ${rightTeamName}`
-              : '✋ 復原 Undo';
+        const zoneColor = zone.color;
+        const title = '✋ 復原 Undo';
 
         ctx.save();
         this._roundRect(ctx, zx, zy, zw, zh, 10);

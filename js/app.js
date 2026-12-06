@@ -421,11 +421,7 @@ class PickleVisionApp {
     for (const btn of this.el.simButtons) {
       btn.addEventListener('click', () => {
         const scenario = btn.dataset.sim;
-        if (scenario === 'gesture_left') {
-          this.simulator.triggerGestureScenario('left_score', this.vision.config.gestureHoldSec);
-        } else if (scenario === 'gesture_right') {
-          this.simulator.triggerGestureScenario('right_score', this.vision.config.gestureHoldSec);
-        } else if (scenario === 'gesture_undo') {
+        if (scenario === 'gesture_undo') {
           this.simulator.triggerGestureScenario('undo', this.vision.config.gestureHoldSec);
         } else {
           this.simulator.triggerBallScenario(scenario);
