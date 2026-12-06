@@ -58,7 +58,15 @@ class PickleVisionApp {
     this.sourceMode = 'sim'; // 'sim' | 'camera' | 'video'
     this.actionMode = this.prefs.actionMode || 'auto'; // 'auto' | 'confirm'
     this.borderlineConfirm = this.prefs.borderlineConfirm !== false;
+    this.autoLandscape = this.prefs.autoLandscape !== false;
+    this.theaterMode = false;
+    this.theaterAutoEntered = false;
+    this.landscapeDismissed = false;
     this.facingMode = 'environment'; // 'environment' | 'user'
+    this.selectedCameraDeviceId = null;
+    this.ultraWideDeviceId = null;
+    this.cameraZoomRange = null;
+    this._orientReloadTimer = null;
     this.cameraStream = null;
     this.videoObjectUrl = null;
     this.calibrationLocked = false;
@@ -88,6 +96,7 @@ class PickleVisionApp {
     this._renderScoreboard(this.engine.getSnapshot());
     this._setSourceMode('sim');
     this._checkUrlAutoJoin();
+    this._handleViewportOrientationChange();
     this._startLoop();
   }
 
@@ -113,6 +122,7 @@ class PickleVisionApp {
         voiceEnabled: this.audio.voiceEnabled,
         actionMode: this.actionMode,
         borderlineConfirm: this.borderlineConfirm,
+        autoLandscape: this.autoLandscape,
         courtQuad: this.vision.courtQuad,
         matchmaker: this.matchmaker.toJSON(),
         visionConfig: {
@@ -184,6 +194,23 @@ class PickleVisionApp {
       btnResetMatch: $('btnResetMatch'),
 
       // Stage
+      visionStagePanel: $('visionStagePanel'),
+      viewportStageShell: $('viewportStageShell'),
+      viewportWrap: $('viewportWrap'),
+      chkAutoLandscape: $('chkAutoLandscape'),
+      btnTheaterMode: $('btnTheaterMode'),
+      theaterHud: $('theaterHud'),
+      hudLeftTeam: $('hudLeftTeam'),
+      hudRightTeam: $('hudRightTeam'),
+      hudLeftScore: $('hudLeftScore'),
+      hudRightScore: $('hudRightScore'),
+      hudCallout: $('hudCallout'),
+      btnHudLeftWin: $('btnHudLeftWin'),
+      btnHudRightWin: $('btnHudRightWin'),
+      btnHudUndo: $('btnHudUndo'),
+      btnHudUltraWide: $('btnHudUltraWide'),
+      btnHudLockQuad: $('btnHudLockQuad'),
+      btnExitTheater: $('btnExitTheater'),
       sourceTabs: Array.from(document.querySelectorAll('.seg-tab[data-source]')),
       coverageButtons: Array.from(document.querySelectorAll('[data-coverage]')),
       telemetryFps: $('telemetryFps'),
@@ -212,6 +239,11 @@ class PickleVisionApp {
       btnAutoDemo: $('btnAutoDemo'),
       btnCameraToggle: $('btnCameraToggle'),
       btnFlipCamera: $('btnFlipCamera'),
+      btnUltraWide: $('btnUltraWide'),
+      selectCameraLens: $('selectCameraLens'),
+      zoomControlWrap: $('zoomControlWrap'),
+      sliderCamZoom: $('sliderCamZoom'),
+      valCamZoom: $('valCamZoom'),
       btnRecalBgCam: $('btnRecalBgCam'),
       cameraStatusText: $('cameraStatusText'),
       videoFileInput: $('videoFileInput'),
@@ -547,6 +579,7 @@ class PickleVisionApp {
       this.calibrationLocked = !this.calibrationLocked;
       this.el.btnLockQuad.classList.toggle('active', this.calibrationLocked);
       this.el.btnLockQuad.textContent = this.calibrationLocked ? '🔒 球場框已鎖定' : '🔓 拖曳校準球場 4 角';
+      this.el.btnHudLockQuad.textContent = this.calibrationLocked ? '🔒' : '🔓';
     });
     this.el.btnResetQuad.addEventListener('click', () => {
       this.vision.resetCourtQuad();
@@ -683,6 +716,54 @@ class PickleVisionApp {
       this.engine.configure({ winByTwo: e.target.checked });
     });
 
+    // Theater Wide Vision Mode & Mobile Landscape Auto-Expand
+    this.el.chkAutoLandscape.addEventListener('change', (e) => {
+      this.autoLandscape = e.target.checked;
+      this.landscapeDismissed = false;
+      this._savePrefs();
+      this._handleViewportOrientationChange();
+    });
+    this.el.btnTheaterMode.addEventListener('click', () => {
+      if (this.theaterMode) this._exitTheaterMode(true);
+      else this._enterTheaterMode(false);
+    });
+    this.el.btnExitTheater.addEventListener('click', () => this._exitTheaterMode(true));
+    this.el.btnHudLeftWin.addEventListener('click', () => this.engine.awardRallyToSide('left'));
+    this.el.btnHudRightWin.addEventListener('click', () => this.engine.awardRallyToSide('right'));
+    this.el.btnHudUndo.addEventListener('click', () => this.engine.undo());
+    this.el.btnHudLockQuad.addEventListener('click', () => this.el.btnLockQuad.click());
+    this.el.btnHudUltraWide.addEventListener('click', () => this._activateUltraWide());
+    this.el.btnUltraWide.addEventListener('click', () => this._activateUltraWide());
+
+    this.el.selectCameraLens.addEventListener('change', (e) => {
+      const id = e.target.value;
+      if (id) {
+        this.selectedCameraDeviceId = id;
+        this._startCamera({ deviceId: id });
+      }
+    });
+
+    this.el.sliderCamZoom.addEventListener('input', (e) => {
+      const z = Number(e.target.value);
+      this._applyCameraZoom(z);
+    });
+
+    this.el.sourceVideo.addEventListener('resize', () => {
+      if (this.el.sourceVideo.videoWidth > 0 && this.el.sourceVideo.videoHeight > 0) {
+        this._syncStageAspectRatio(this.el.sourceVideo.videoWidth, this.el.sourceVideo.videoHeight);
+      }
+    });
+
+    const onOrient = () => this._handleViewportOrientationChange();
+    window.addEventListener('resize', onOrient);
+    window.addEventListener('orientationchange', onOrient);
+    screen.orientation?.addEventListener?.('change', onOrient);
+    document.addEventListener('fullscreenchange', () => {
+      if (this.theaterMode && !this.theaterAutoEntered && !document.fullscreenElement && !this._isMobileLandscape()) {
+        this._exitTheaterMode(true);
+      }
+    });
+
     // Open-Play Matchmaker Events
     this._bindMatchmakerEvents();
 
@@ -693,6 +774,7 @@ class PickleVisionApp {
     window.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
       if (e.key === 'Escape') {
+        if (this.theaterMode) this._exitTheaterMode(true);
         if (!this.el.ledOverlay.hidden) this._exitLedMode();
         if (!this.el.multiCamModal.hidden) this._closeMultiCamModal();
         if (!this.el.snapshotModal.hidden) this.el.snapshotModal.hidden = true;
@@ -1062,6 +1144,7 @@ class PickleVisionApp {
     }
     this.el.sliderNetOffset.disabled = (cfg.coverageMode || 'full') !== 'full';
 
+    this.el.chkAutoLandscape.checked = this.autoLandscape;
     this.el.chkBallTrack.checked = cfg.ballTrackingEnabled;
     this.el.chkGesture.checked = cfg.gestureEnabled;
     this.el.chkHighResRoi.checked = cfg.highResRoiEnabled !== false;
@@ -1219,7 +1302,21 @@ class PickleVisionApp {
     this.el.ledRightServe.textContent = `● ${serveLabel}`;
     if (!isRemoteMirror) {
       this.el.btnLedUndo.disabled = !snap.canUndo;
+      this.el.btnHudUndo.disabled = !snap.canUndo;
     }
+
+    // Sync Theater Wide Mode Floating HUD
+    this.el.hudLeftTeam.textContent = leftTeam.name;
+    this.el.hudRightTeam.textContent = rightTeam.name;
+    this.el.hudLeftScore.textContent = String(snap.scores[leftId]);
+    this.el.hudRightScore.textContent = String(snap.scores[rightId]);
+    this.el.hudLeftScore.style.color = leftTeam.color;
+    this.el.hudRightScore.style.color = rightTeam.color;
+    this.el.hudLeftTeam.style.color = leftTeam.color;
+    this.el.hudRightTeam.style.color = rightTeam.color;
+    this.el.btnHudLeftWin.style.background = leftTeam.color;
+    this.el.btnHudRightWin.style.background = rightTeam.color;
+    this.el.hudCallout.textContent = snap.callout;
   }
 
   /* ========================================================================
@@ -1704,12 +1801,13 @@ class PickleVisionApp {
       this.el.sourceVideo.hidden = true;
       this.el.simCanvas.hidden = false;
       this.el.stagePlaceholder.hidden = true;
+      this._syncStageAspectRatio(this.el.simCanvas.width, this.el.simCanvas.height);
     } else if (mode === 'camera') {
       this.el.simCanvas.hidden = true;
       this.el.sourceVideo.hidden = false;
       this.el.sourceVideo.src = '';
       if (!this.cameraStream) {
-        this.el.placeholderText.textContent = '請點擊「啟動攝影機」並允許瀏覽器存取鏡頭（支援前後切換）';
+        this.el.placeholderText.textContent = '請點擊「啟動攝影機」並允許瀏覽器存取鏡頭（建議橫放手機＋超廣角鏡頭拍全場）';
         this.el.btnPlaceholderAction.textContent = '啟動攝影機';
         this.el.stagePlaceholder.hidden = false;
       }
@@ -1724,11 +1822,30 @@ class PickleVisionApp {
         this.el.sourceVideo.srcObject = null;
         this.el.sourceVideo.src = this.videoObjectUrl;
         this.el.stagePlaceholder.hidden = true;
+        if (this.el.sourceVideo.videoWidth > 0) {
+          this._syncStageAspectRatio(this.el.sourceVideo.videoWidth, this.el.sourceVideo.videoHeight);
+        }
       }
     }
   }
 
-  async _startCamera() {
+  _syncStageAspectRatio(width, height) {
+    if (!width || !height) return;
+    const ar = Math.max(0.45, Math.min(2.6, width / height));
+    this.el.viewportStageShell.style.setProperty('--stage-ar', `${width} / ${height}`);
+    this.el.viewportStageShell.style.setProperty('--stage-ar-num', ar.toFixed(4));
+
+    // Keep overlayCanvas crisp & aspect-matched so handles and circles are never stretched
+    const maxDim = 960;
+    const nextW = ar >= 1 ? maxDim : Math.round(maxDim * ar);
+    const nextH = ar >= 1 ? Math.round(maxDim / ar) : maxDim;
+    if (this.el.overlayCanvas.width !== nextW || this.el.overlayCanvas.height !== nextH) {
+      this.el.overlayCanvas.width = nextW;
+      this.el.overlayCanvas.height = nextH;
+    }
+  }
+
+  async _startCamera({ deviceId = null } = {}) {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.el.cameraStatusText.textContent = '此瀏覽器不支援攝影機 API（需使用 HTTPS 開啟）';
       this.el.placeholderText.textContent = '此裝置或瀏覽器無法呼叫攝影機，請確認透過 HTTPS 網址開啟。';
@@ -1738,18 +1855,24 @@ class PickleVisionApp {
     this._stopCamera();
     this.el.cameraStatusText.textContent = '正在請求攝影機權限...';
 
-    const constraints = {
-      audio: false,
-      video: {
-        facingMode: { ideal: this.facingMode },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 },
-      },
+    const isLandscape = window.innerWidth >= window.innerHeight;
+    const videoConstraints = {
+      width: { ideal: isLandscape ? 1920 : 1280 },
+      height: { ideal: isLandscape ? 1080 : 720 },
+      frameRate: { ideal: 30 },
     };
+    if (isLandscape) {
+      videoConstraints.aspectRatio = { ideal: 16 / 9 };
+    }
+
+    if (deviceId) {
+      videoConstraints.deviceId = { exact: deviceId };
+    } else {
+      videoConstraints.facingMode = { ideal: this.facingMode };
+    }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
       this.cameraStream = stream;
       const vid = this.el.sourceVideo;
       vid.src = '';
@@ -1759,17 +1882,145 @@ class PickleVisionApp {
       vid.setAttribute('webkit-playsinline', '');
       await vid.play();
 
+      if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+        this._syncStageAspectRatio(vid.videoWidth, vid.videoHeight);
+      }
+
+      const track = stream.getVideoTracks()[0];
+      const settings = track?.getSettings?.() || {};
+      if (settings.deviceId) {
+        this.selectedCameraDeviceId = settings.deviceId;
+      }
+
       this.el.stagePlaceholder.hidden = true;
       this.el.btnCameraToggle.textContent = '停止攝影機';
       const camLabel = this.facingMode === 'environment' ? '後置鏡頭' : '前置鏡頭';
       this.el.btnFlipCamera.textContent = `切換前後鏡頭（目前：${camLabel}）`;
       this.el.cameraStatusText.textContent = `即時串流中（${vid.videoWidth}×${vid.videoHeight} · ${camLabel}）`;
+
+      this._inspectCameraCapabilities(track);
+      this._populateCameraLenses(settings.deviceId || null);
+
       this.vision.resetTrackingState();
       this.vision.resetBackgroundModel();
     } catch (err) {
       this.el.cameraStatusText.textContent = `無法啟動相機：${err.message || err.name}`;
       this.el.placeholderText.textContent = `相機啟動失敗（${err.name || '權限不足'}），請確認已允許網站使用攝影機。`;
       this.el.stagePlaceholder.hidden = false;
+    }
+  }
+
+  _inspectCameraCapabilities(track) {
+    this.cameraZoomRange = null;
+    this.el.zoomControlWrap.hidden = true;
+    if (!track || typeof track.getCapabilities !== 'function') {
+      this._updateUltraWideButtons();
+      return;
+    }
+
+    try {
+      const caps = track.getCapabilities();
+      if (caps.zoom && typeof caps.zoom.min === 'number' && caps.zoom.max > caps.zoom.min) {
+        const minZ = Number(caps.zoom.min.toFixed(2));
+        const maxZ = Number(Math.min(3.0, caps.zoom.max).toFixed(2));
+        const stepZ = caps.zoom.step ? Math.max(0.05, caps.zoom.step) : 0.1;
+        this.cameraZoomRange = { min: minZ, max: maxZ, step: stepZ };
+
+        this.el.sliderCamZoom.min = String(minZ);
+        this.el.sliderCamZoom.max = String(maxZ);
+        this.el.sliderCamZoom.step = String(stepZ);
+
+        // Automatically open at widest available angle (e.g. 0.5x Ultra-Wide!)
+        const startZoom = minZ < 1 ? minZ : Math.min(1, maxZ);
+        this.el.sliderCamZoom.value = String(startZoom);
+        this.el.valCamZoom.textContent = `${startZoom.toFixed(1)}×`;
+        this.el.zoomControlWrap.hidden = false;
+
+        if (minZ < 1) {
+          this._applyCameraZoom(minZ);
+        }
+      }
+    } catch {
+      // Ignore unsupported capability reads
+    }
+    this._updateUltraWideButtons();
+  }
+
+  async _applyCameraZoom(zoomVal) {
+    const track = this.cameraStream?.getVideoTracks?.()[0];
+    if (!track || !this.cameraZoomRange) return;
+    const clamped = Math.max(this.cameraZoomRange.min, Math.min(this.cameraZoomRange.max, zoomVal));
+    this.el.sliderCamZoom.value = String(clamped);
+    this.el.valCamZoom.textContent = `${clamped.toFixed(1)}×`;
+    try {
+      await track.applyConstraints({ advanced: [{ zoom: clamped }] });
+    } catch {
+      try {
+        await track.applyConstraints({ zoom: clamped });
+      } catch {
+        // Ignore if device refuses dynamic zoom update
+      }
+    }
+  }
+
+  async _populateCameraLenses(activeDeviceId = null) {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      this.ultraWideDeviceId = null;
+
+      if (cams.length <= 1) {
+        this.el.selectCameraLens.hidden = true;
+        this._updateUltraWideButtons();
+        return;
+      }
+
+      this.el.selectCameraLens.innerHTML = cams
+        .map((cam, idx) => {
+          const rawLabel = cam.label || `鏡頭 ${idx + 1}`;
+          const isUltraWide = /ultra\s*wide|0\.5x|超廣角/i.test(rawLabel) && !/front|前置/i.test(rawLabel);
+          if (isUltraWide && !this.ultraWideDeviceId) {
+            this.ultraWideDeviceId = cam.deviceId;
+          }
+          const prefix = isUltraWide ? '🔭 ' : '';
+          const selected = cam.deviceId === activeDeviceId ? 'selected' : '';
+          return `<option value="${this._escapeHtml(cam.deviceId)}" ${selected}>${prefix}${this._escapeHtml(rawLabel)}</option>`;
+        })
+        .join('');
+
+      this.el.selectCameraLens.hidden = false;
+      this._updateUltraWideButtons();
+    } catch {
+      // Ignore enumerateDevices errors
+    }
+  }
+
+  _updateUltraWideButtons() {
+    const hasOpticalWide = Boolean(this.cameraZoomRange && this.cameraZoomRange.min < 1);
+    const hasUltraWideLens = Boolean(this.ultraWideDeviceId);
+    const show = Boolean(this.cameraStream && (hasOpticalWide || hasUltraWideLens));
+
+    this.el.btnUltraWide.hidden = !show;
+    this.el.btnHudUltraWide.hidden = !show;
+    if (show) {
+      const zoomTag = hasOpticalWide ? ` (${this.cameraZoomRange.min}×)` : '';
+      this.el.btnUltraWide.textContent = `🔭 超廣角${zoomTag}`;
+      this.el.btnHudUltraWide.textContent = `🔭 超廣角${zoomTag}`;
+    }
+  }
+
+  async _activateUltraWide() {
+    if (this.ultraWideDeviceId && this.selectedCameraDeviceId !== this.ultraWideDeviceId) {
+      this.selectedCameraDeviceId = this.ultraWideDeviceId;
+      this.el.selectCameraLens.value = this.ultraWideDeviceId;
+      await this._startCamera({ deviceId: this.ultraWideDeviceId });
+      this._showToast('已切換至實體超廣角鏡頭！', false);
+      return;
+    }
+    if (this.cameraZoomRange && this.cameraZoomRange.min < 1) {
+      await this._applyCameraZoom(this.cameraZoomRange.min);
+      this._showToast(`已切換至最廣視角（${this.cameraZoomRange.min}×）`, false);
     }
   }
 
@@ -1781,6 +2032,9 @@ class PickleVisionApp {
     if (this.el.sourceVideo.srcObject) {
       this.el.sourceVideo.srcObject = null;
     }
+    this.cameraZoomRange = null;
+    this.el.zoomControlWrap.hidden = true;
+    this._updateUltraWideButtons();
     this.el.btnCameraToggle.textContent = '啟動攝影機';
     this.el.cameraStatusText.textContent = '已停止攝影機';
     if (this.sourceMode === 'camera') {
@@ -1790,6 +2044,7 @@ class PickleVisionApp {
 
   async _flipCamera() {
     this.facingMode = this.facingMode === 'environment' ? 'user' : 'environment';
+    this.selectedCameraDeviceId = null;
     const label = this.facingMode === 'environment' ? '後置' : '前置';
     this.el.btnFlipCamera.textContent = `切換前後鏡頭（${label}）`;
     if (this.cameraStream) {
@@ -1809,6 +2064,7 @@ class PickleVisionApp {
     vid.setAttribute('webkit-playsinline', '');
 
     vid.onloadedmetadata = () => {
+      this._syncStageAspectRatio(vid.videoWidth, vid.videoHeight);
       this.el.stagePlaceholder.hidden = true;
       this.el.btnVideoPlayPause.disabled = false;
       this.el.btnVideoRestart.disabled = false;
@@ -1823,6 +2079,90 @@ class PickleVisionApp {
   _recalibrateBackground() {
     this.vision.resetBackgroundModel();
     this._showToast('已重新擷取手勢感應區背景模型', false);
+  }
+
+  /* ========================================================================
+     Wide Landscape Theater Vision Mode & Orientation Synchronization
+     ======================================================================== */
+  _isMobileLandscape() {
+    return window.innerWidth > window.innerHeight && window.innerHeight <= 540;
+  }
+
+  _enterTheaterMode(fromAutoLandscape = false) {
+    this.theaterMode = true;
+    this.theaterAutoEntered = fromAutoLandscape;
+    this.el.viewportStageShell.classList.add('is-theater');
+    this.el.theaterHud.hidden = false;
+    this.el.btnTheaterMode.classList.add('active');
+    this.el.btnTheaterMode.textContent = '✕ 退出寬屏';
+    document.body.style.overflow = 'hidden';
+
+    if (!fromAutoLandscape) {
+      const shell = this.el.viewportStageShell;
+      if (shell.requestFullscreen) {
+        shell.requestFullscreen().catch(() => {});
+      }
+      if (screen.orientation?.lock) {
+        screen.orientation.lock('landscape').catch(() => {});
+      }
+    }
+  }
+
+  _exitTheaterMode(manualExit = false) {
+    this.theaterMode = false;
+    this.theaterAutoEntered = false;
+    if (manualExit && this._isMobileLandscape()) {
+      this.landscapeDismissed = true;
+    }
+    this.el.viewportStageShell.classList.remove('is-theater');
+    this.el.theaterHud.hidden = true;
+    this.el.btnTheaterMode.classList.remove('active');
+    this.el.btnTheaterMode.textContent = '⛶ 寬屏全螢幕';
+    document.body.style.overflow = '';
+
+    if (document.fullscreenElement === this.el.viewportStageShell && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+    if (screen.orientation?.unlock) {
+      try {
+        screen.orientation.unlock();
+      } catch {}
+    }
+  }
+
+  _handleViewportOrientationChange() {
+    const isMobileLand = this._isMobileLandscape();
+
+    if (!isMobileLand) {
+      // Returned to portrait or tall desktop viewport
+      this.landscapeDismissed = false;
+      if (this.theaterMode && this.theaterAutoEntered) {
+        this._exitTheaterMode(false);
+      }
+    } else if (
+      this.autoLandscape &&
+      !this.landscapeDismissed &&
+      !this.theaterMode &&
+      this.el.ledOverlay.hidden &&
+      this.el.multiCamModal.hidden &&
+      this.el.snapshotModal.hidden
+    ) {
+      this._enterTheaterMode(true);
+    }
+
+    // If camera is streaming and screen rotated between landscape/portrait, re-request matching wide stream
+    if (this.cameraStream && this.el.sourceVideo.videoWidth > 0 && this.el.sourceVideo.videoHeight > 0) {
+      const screenLand = window.innerWidth > window.innerHeight;
+      const videoLand = this.el.sourceVideo.videoWidth > this.el.sourceVideo.videoHeight;
+      if (screenLand !== videoLand) {
+        clearTimeout(this._orientReloadTimer);
+        this._orientReloadTimer = setTimeout(() => {
+          if (this.cameraStream) {
+            this._startCamera({ deviceId: this.selectedCameraDeviceId });
+          }
+        }, 380);
+      }
+    }
   }
 
   /* ========================================================================

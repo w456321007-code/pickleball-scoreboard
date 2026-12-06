@@ -158,7 +158,7 @@
     </section>
 
     <!-- Hybrid Vision Stage -->
-    <section class="vision-stage-panel" aria-label="混合式影像辨識畫面">
+    <section class="vision-stage-panel" id="visionStagePanel" aria-label="混合式影像辨識畫面">
       <div class="stage-header">
         <div class="segmented-tabs" role="tablist" aria-label="影像來源切換">
           <button id="tabSim" class="seg-tab active" role="tab" aria-selected="true" data-source="sim" type="button">
@@ -172,54 +172,85 @@
           </button>
         </div>
 
-        <div class="vision-telemetry">
-          <span class="telemetry-chip" id="telemetryFps">0 FPS</span>
-          <span class="telemetry-chip" id="telemetryBall">球體：搜尋中</span>
-          <span class="telemetry-chip" id="telemetryLastEvent">待命中</span>
+        <div class="stage-header-right">
+          <div class="vision-telemetry">
+            <span class="telemetry-chip" id="telemetryFps">0 FPS</span>
+            <span class="telemetry-chip" id="telemetryBall">球體：搜尋中</span>
+            <span class="telemetry-chip" id="telemetryLastEvent">待命中</span>
+          </div>
+          <label class="switch-item switch-compact" title="手機橫放時自動水平放大影像判讀畫面">
+            <input id="chkAutoLandscape" type="checkbox" checked />
+            <span>橫放自動寬屏</span>
+          </label>
+          <button id="btnTheaterMode" class="btn-chip btn-chip-lime" type="button" title="將影像判讀畫面水平放大至全螢幕">
+            ⛶ 寬屏全螢幕
+          </button>
         </div>
       </div>
 
-      <!-- 16:9 Live Stage Viewport -->
-      <div class="viewport-wrap" id="viewportWrap">
-        <!-- iOS Safari compatible video element -->
-        <video
-          id="sourceVideo"
-          class="stage-media"
-          autoplay
-          playsinline
-          webkit-playsinline
-          muted
-          hidden
-        ></video>
-
-        <!-- Simulator / Video Mirror Canvas -->
-        <canvas id="simCanvas" class="stage-media" width="640" height="360"></canvas>
-
-        <!-- Interactive Overlay Canvas (4-corner court quad, ball trail, gesture zones) -->
-        <canvas id="overlayCanvas" class="stage-overlay" width="960" height="540"></canvas>
-
-        <!-- Camera/Video Empty Prompt Overlay -->
-        <div class="stage-placeholder" id="stagePlaceholder" hidden>
-          <p id="placeholderText">點擊下方「啟動攝影機」開始即時場邊辨識</p>
-          <button id="btnPlaceholderAction" class="btn-primary" type="button">啟動攝影機</button>
-        </div>
-
-        <!-- Floating Confirmation Bar (Confirm Mode) -->
-        <div class="confirm-bar" id="confirmBar" hidden role="alert">
-          <div class="confirm-info">
-            <span class="confirm-badge" id="confirmBadge">影像偵測</span>
-            <span class="confirm-text" id="confirmText">偵測到右區兩跳死球 → 左方贏球</span>
+      <!-- Stage Shell (expands edge-to-edge in Theater / Mobile Landscape Wide Mode) -->
+      <div class="viewport-stage-shell" id="viewportStageShell">
+        <!-- Slim Translucent HUD (visible only in Theater / Full-Screen Wide Mode) -->
+        <div class="theater-hud" id="theaterHud" hidden>
+          <div class="theater-hud-score">
+            <span class="hud-team hud-left" id="hudLeftTeam">藍隊</span>
+            <strong class="hud-num hud-left" id="hudLeftScore">0</strong>
+            <span class="hud-callout" id="hudCallout">0-0-2</span>
+            <strong class="hud-num hud-right" id="hudRightScore">0</strong>
+            <span class="hud-team hud-right" id="hudRightTeam">橘隊</span>
           </div>
-          <div class="confirm-actions">
-            <button id="btnConfirmApply" class="btn-confirm-ok" type="button">確認套用</button>
-            <button id="btnConfirmDismiss" class="btn-confirm-cancel" type="button">忽略</button>
+          <div class="theater-hud-actions">
+            <button id="btnHudLeftWin" class="hud-btn hud-btn-left" type="button">左贏</button>
+            <button id="btnHudRightWin" class="hud-btn hud-btn-right" type="button">右贏</button>
+            <button id="btnHudUndo" class="hud-btn" type="button" title="復原">↶</button>
+            <button id="btnHudUltraWide" class="hud-btn hud-btn-lime" type="button" hidden>🔭 超廣角</button>
+            <button id="btnHudLockQuad" class="hud-btn" type="button" title="鎖定/解鎖球場4角">🔓</button>
+            <button id="btnExitTheater" class="hud-btn hud-btn-exit" type="button">✕ 退出</button>
           </div>
         </div>
 
-        <!-- Floating Auto-Score Toast with One-Tap Undo -->
-        <div class="undo-toast" id="undoToast" hidden role="status">
-          <span class="undo-toast-text" id="undoToastText">自動計分已套用</span>
-          <button id="btnToastUndo" class="btn-toast-undo" type="button">誤判復原</button>
+        <!-- Aspect-Matched Live Stage Viewport -->
+        <div class="viewport-wrap" id="viewportWrap">
+          <!-- iOS Safari compatible video element -->
+          <video
+            id="sourceVideo"
+            class="stage-media"
+            autoplay
+            playsinline
+            webkit-playsinline
+            muted
+            hidden
+          ></video>
+
+          <!-- Simulator / Video Mirror Canvas -->
+          <canvas id="simCanvas" class="stage-media" width="640" height="360"></canvas>
+
+          <!-- Interactive Overlay Canvas (4-corner court quad, ball trail, gesture zones) -->
+          <canvas id="overlayCanvas" class="stage-overlay" width="960" height="540"></canvas>
+
+          <!-- Camera/Video Empty Prompt Overlay -->
+          <div class="stage-placeholder" id="stagePlaceholder" hidden>
+            <p id="placeholderText">點擊下方「啟動攝影機」開始即時場邊辨識</p>
+            <button id="btnPlaceholderAction" class="btn-primary" type="button">啟動攝影機</button>
+          </div>
+
+          <!-- Floating Confirmation Bar (Confirm Mode) -->
+          <div class="confirm-bar" id="confirmBar" hidden role="alert">
+            <div class="confirm-info">
+              <span class="confirm-badge" id="confirmBadge">影像偵測</span>
+              <span class="confirm-text" id="confirmText">偵測到右區兩跳死球 → 左方贏球</span>
+            </div>
+            <div class="confirm-actions">
+              <button id="btnConfirmApply" class="btn-confirm-ok" type="button">確認套用</button>
+              <button id="btnConfirmDismiss" class="btn-confirm-cancel" type="button">忽略</button>
+            </div>
+          </div>
+
+          <!-- Floating Auto-Score Toast with One-Tap Undo -->
+          <div class="undo-toast" id="undoToast" hidden role="status">
+            <span class="undo-toast-text" id="undoToastText">自動計分已套用</span>
+            <button id="btnToastUndo" class="btn-toast-undo" type="button">誤判復原</button>
+          </div>
         </div>
       </div>
 
@@ -237,8 +268,15 @@
       <div class="source-toolbar" id="toolbarCamera" hidden>
         <button id="btnCameraToggle" class="btn-primary-sm" type="button">啟動攝影機</button>
         <button id="btnFlipCamera" class="btn-chip" type="button">切換前後鏡頭（後置）</button>
+        <button id="btnUltraWide" class="btn-chip btn-chip-lime" type="button" hidden>🔭 切超廣角</button>
+        <select id="selectCameraLens" class="lens-select" aria-label="選擇實體鏡頭" hidden></select>
+        <div class="zoom-inline" id="zoomControlWrap" hidden>
+          <span class="toolbar-label">視角</span>
+          <input id="sliderCamZoom" type="range" min="0.5" max="2" step="0.1" value="1" />
+          <span class="slider-val" id="valCamZoom">1.0×</span>
+        </div>
         <button id="btnRecalBgCam" class="btn-chip" type="button">重設手勢背景</button>
-        <span class="toolbar-hint" id="cameraStatusText">尚未開啟相機</span>
+        <span class="toolbar-hint" id="cameraStatusText">尚未開啟相機（建議橫放手機＋開啟超廣角拍更廣）</span>
       </div>
 
       <div class="source-toolbar" id="toolbarVideo" hidden>

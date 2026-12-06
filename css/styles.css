@@ -2073,3 +2073,227 @@ input[type="range"].hue-slider {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Wide Landscape Vision Theater Mode, Ultra-Wide Lens & Zoom Controls
+   ========================================================================== */
+.stage-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.switch-compact {
+  font-size: 0.76rem;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(11, 18, 28, 0.7);
+  border: 1px solid var(--border-subtle);
+}
+
+.switch-compact input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+}
+
+.viewport-stage-shell {
+  position: relative;
+  width: 100%;
+}
+
+.viewport-wrap {
+  aspect-ratio: var(--stage-ar, 16 / 9);
+}
+
+/* Full-Viewport Horizontal Theater Vision Mode */
+.viewport-stage-shell.is-theater {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  width: 100vw;
+  width: 100dvw;
+  height: 100vh;
+  height: 100dvh;
+  background: #000000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.viewport-stage-shell.is-theater .viewport-wrap {
+  width: min(100vw, calc(100vh * var(--stage-ar-num, 1.7778)));
+  width: min(100dvw, calc(100dvh * var(--stage-ar-num, 1.7778)));
+  height: min(100vh, calc(100vw / var(--stage-ar-num, 1.7778)));
+  height: min(100dvh, calc(100dvw / var(--stage-ar-num, 1.7778)));
+  aspect-ratio: auto;
+  border: none;
+  border-radius: 0;
+}
+
+/* Split Floating HUD Pills inside Theater Mode (leaves top-center gesture zone unobstructed) */
+.theater-hud {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+}
+
+.theater-hud-score,
+.theater-hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 12px;
+  background: rgba(9, 15, 24, 0.74);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  pointer-events: auto;
+}
+
+.theater-hud-score {
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.theater-hud-actions {
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.hud-team {
+  font-size: 0.78rem;
+  font-weight: 700;
+  max-width: 96px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-num {
+  font-size: 1.15rem;
+  font-weight: 900;
+}
+
+.hud-left {
+  color: var(--team-a);
+}
+
+.hud-right {
+  color: var(--team-b);
+}
+
+.hud-callout {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-lime-dim);
+  color: var(--accent-lime);
+  font-size: 0.88rem;
+  font-weight: 900;
+}
+
+.theater-hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.hud-btn {
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.hud-btn:active {
+  transform: scale(0.96);
+}
+
+.hud-btn-left {
+  background: rgba(59, 158, 255, 0.85);
+  border-color: transparent;
+}
+
+.hud-btn-right {
+  background: rgba(255, 122, 47, 0.85);
+  border-color: transparent;
+}
+
+.hud-btn-lime {
+  background: rgba(200, 241, 53, 0.2);
+  border-color: rgba(200, 241, 53, 0.55);
+  color: var(--accent-lime);
+}
+
+.hud-btn-exit {
+  background: rgba(239, 68, 68, 0.25);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+}
+
+/* Camera Lens Selector & Optical Zoom Slider */
+.lens-select {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  max-width: 210px;
+}
+
+.zoom-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(11, 18, 28, 0.7);
+  border: 1px solid var(--border-subtle);
+}
+
+.zoom-inline input[type="range"] {
+  width: 84px;
+  margin-bottom: 0;
+}
+
+/* Mobile Landscape Full-Width Expansion (even outside Theater Mode) */
+@media (orientation: landscape) and (max-height: 540px) {
+  .topbar {
+    position: static;
+    padding: 5px max(10px, env(safe-area-inset-right)) 5px max(10px, env(safe-area-inset-left));
+  }
+
+  .app-shell {
+    max-width: 100%;
+    padding: 6px max(8px, env(safe-area-inset-right)) 16px max(8px, env(safe-area-inset-left));
+    gap: 8px;
+  }
+
+  .vision-stage-panel {
+    padding: 8px;
+  }
+
+  .viewport-stage-shell:not(.is-theater) .viewport-wrap {
+    max-height: calc(100dvh - 54px);
+    width: min(100%, calc((100dvh - 54px) * var(--stage-ar-num, 1.7778)));
+    margin: 0 auto;
+  }
+}
