@@ -27,6 +27,9 @@
     </div>
 
     <div class="topbar-actions">
+      <button id="btnJumpMatchmaker" class="pill-btn" type="button" title="前往揪團名單與自動隨機配對">
+        <span>👥 排隊配對</span>
+      </button>
       <button id="btnMultiCam" class="pill-btn" type="button" title="掃描 QR Code 串連多支手機負責左右半場辨識">
         <span class="dot" id="multiCamDot"></span>
         <span id="multiCamBtnText">多機掃碼</span>
@@ -75,7 +78,7 @@
             id="leftTeamName"
             class="team-name-input"
             type="text"
-            maxlength="18"
+            maxlength="28"
             value="藍隊"
             aria-label="左側隊伍名稱"
           />
@@ -97,6 +100,9 @@
           <div class="official-callout" id="officialCallout" aria-live="polite">0-0-2</div>
           <div class="service-court-chip" id="serviceCourtBadge">右發球區（偶數）</div>
           <div class="status-banner" id="matchStatusBanner" hidden></div>
+          <button id="btnQuickNextMatch" class="btn-primary-sm" type="button" hidden>
+            🎲 自動配對下一場並開局
+          </button>
 
           <div class="quick-actions">
             <button id="btnSwapSides" class="btn-secondary" type="button" title="交換鏡頭左右兩側對應隊伍">
@@ -133,7 +139,7 @@
             id="rightTeamName"
             class="team-name-input"
             type="text"
-            maxlength="18"
+            maxlength="28"
             value="橘隊"
             aria-label="右側隊伍名稱"
           />
@@ -270,6 +276,131 @@
       </div>
     </section>
 
+    <!-- Open-Play Fair Rotation & Win-Rate Balanced Matchmaker -->
+    <section class="matchmaker-panel" id="matchmakerPanel" aria-label="揪團名單與自動隨機配對">
+      <div class="mm-header">
+        <div class="mm-title-group">
+          <h2 class="card-title">👥 揪團自動配對與勝率平衡</h2>
+          <div class="mm-badges">
+            <span class="telemetry-chip" id="mmStatActive">上場 0 人</span>
+            <span class="telemetry-chip" id="mmStatSpread">場次差距 0 場</span>
+            <span class="telemetry-chip" id="mmStatCoverage">隊友覆蓋 0%</span>
+          </div>
+        </div>
+        <div class="mm-quick-target">
+          <label for="mmCustomTarget" class="setting-label">幾分結束：</label>
+          <input
+            id="mmCustomTarget"
+            class="target-num-input"
+            type="number"
+            min="1"
+            max="99"
+            step="1"
+            value="11"
+            aria-label="自訂幾分結束"
+          />
+          <span class="setting-label">分</span>
+        </div>
+      </div>
+
+      <!-- Add Players Row -->
+      <div class="mm-input-row">
+        <input
+          id="inputPlayerNames"
+          class="mm-name-input"
+          type="text"
+          placeholder="輸入大家的名字（可用空白、逗號一次輸入多人，例：小明 小美 阿華 大雄 小玉）"
+          autocomplete="off"
+        />
+        <button id="btnAddPlayers" class="btn-primary-sm" type="button">+ 加入名單</button>
+        <button id="btnDemoPlayers" class="btn-chip" type="button" title="快速填入 6 位範例球員測試配對">範例 6 人</button>
+      </div>
+
+      <!-- Mode Toggles & Primary Draw Actions -->
+      <div class="mm-controls-bar">
+        <div class="mm-toggles">
+          <label class="switch-item mm-balance-toggle">
+            <input id="chkWinRateBalance" type="checkbox" />
+            <span><strong>⚖️ 勝率平衡配對</strong>（高勝率搭低勝率）</span>
+          </label>
+          <label class="switch-item">
+            <input id="chkAutoRecord" type="checkbox" checked />
+            <span>比賽結束自動記錄勝敗與場次</span>
+          </label>
+        </div>
+
+        <div class="mm-action-btns">
+          <button id="btnDrawMatch" class="btn-primary-sm" type="button">🎲 自動隨機配對</button>
+          <button id="btnApplyMatch" class="btn-chip btn-chip-lime" type="button" disabled>▶ 套用至記分板並開局</button>
+          <button id="btnUndoRecord" class="btn-chip" type="button" hidden>↶ 撤銷上一筆戰績</button>
+        </div>
+      </div>
+
+      <p class="mm-mode-hint" id="mmModeHint">
+        目前為「公平隨機輪轉」：優先排場次最少的球員，並盡量讓每個人都能與不同隊友搭檔及對戰。
+      </p>
+
+      <!-- Current Matchup Preview Card -->
+      <div class="mm-match-card" id="currentMatchCard" hidden>
+        <div class="mm-match-head">
+          <span class="mm-match-badge" id="mmMatchBadge">公平輪轉</span>
+          <span class="mm-match-state" id="mmMatchState">待開打</span>
+        </div>
+
+        <div class="mm-versus-grid">
+          <div class="mm-team-box mm-team-a">
+            <span class="mm-team-tag">藍隊（Team A）</span>
+            <div class="mm-team-players" id="mmTeamAPlayers"></div>
+            <span class="mm-team-wr" id="mmTeamAWinRate">平均勝率 50%</span>
+          </div>
+
+          <div class="mm-vs-divider">VS</div>
+
+          <div class="mm-team-box mm-team-b">
+            <span class="mm-team-tag">橘隊（Team B）</span>
+            <div class="mm-team-players" id="mmTeamBPlayers"></div>
+            <span class="mm-team-wr" id="mmTeamBWinRate">平均勝率 50%</span>
+          </div>
+        </div>
+
+        <div class="mm-match-footer">
+          <span class="mm-resting-text" id="mmRestingText">本場輪休：無</span>
+          <div class="mm-settle-btns">
+            <button id="btnRerollMatch" class="btn-chip" type="button">🔄 重抽一組</button>
+            <button id="btnRecordWinA" class="btn-chip btn-chip-blue" type="button">🏆 記藍隊勝</button>
+            <button id="btnRecordWinB" class="btn-chip btn-chip-orange" type="button">🏆 記橘隊勝</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Roster & History Two-Column Area -->
+      <div class="mm-lower-grid">
+        <div class="mm-roster-wrap">
+          <div class="log-header">
+            <span>球員名單與個人勝率（勾選＝上場輪替）</span>
+            <div class="mm-roster-tools">
+              <button id="btnResetStats" class="btn-link-muted" type="button">重設戰績</button>
+              <button id="btnClearRoster" class="btn-link-muted" type="button">清空名單</button>
+            </div>
+          </div>
+          <div class="mm-roster-empty" id="mmRosterEmpty">
+            尚未加入球員，請在上方輸入名字（雙打需至少 4 人、單打需至少 2 人）。
+          </div>
+          <ul class="mm-roster-list" id="mmRosterList"></ul>
+        </div>
+
+        <div class="mm-history-wrap">
+          <div class="log-header">
+            <span>已完成對戰紀錄</span>
+            <span class="log-count" id="mmHistoryCount">0 場</span>
+          </div>
+          <ul class="event-log mm-history-list" id="mmHistoryList">
+            <li class="peer-empty">尚未記錄對戰結果</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
     <!-- Bottom Two-Column Control Panels -->
     <div class="controls-grid">
       <!-- Panel 1: Vision & Gesture Parameters -->
@@ -359,11 +490,28 @@
         </div>
 
         <div class="setting-row">
-          <label class="setting-label">目標分數</label>
-          <div class="segmented-mini">
-            <button class="seg-mini active" data-target="11" type="button">11 分</button>
-            <button class="seg-mini" data-target="15" type="button">15 分</button>
-            <button class="seg-mini" data-target="21" type="button">21 分</button>
+          <label class="setting-label">結束分數</label>
+          <div class="target-score-controls">
+            <div class="segmented-mini">
+              <button class="seg-mini" data-target="7" type="button">7 分</button>
+              <button class="seg-mini active" data-target="11" type="button">11 分</button>
+              <button class="seg-mini" data-target="15" type="button">15 分</button>
+              <button class="seg-mini" data-target="21" type="button">21 分</button>
+            </div>
+            <div class="custom-target-wrap">
+              <label for="inputCustomTarget" class="setting-label">自訂</label>
+              <input
+                id="inputCustomTarget"
+                class="target-num-input"
+                type="number"
+                min="1"
+                max="99"
+                step="1"
+                value="11"
+                aria-label="自訂結束分數"
+              />
+              <span class="setting-label">分</span>
+            </div>
           </div>
         </div>
 

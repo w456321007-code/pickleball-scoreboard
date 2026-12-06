@@ -5,12 +5,13 @@
  * Camera/Video streams, Screen Wake Lock API, Pointer 4-corner calibration, and LED Mode.
  */
 
-import { PickleballScoringEngine } from './scoring-engine.js';
+import { PickleballScoringEngine, normalizeTargetScore } from './scoring-engine.js';
 import { AudioFeedback } from './audio-feedback.js';
 import { VisionEngine } from './vision-engine.js';
 import { CourtSimulator } from './simulator.js';
 import { renderQRCodeToCanvas } from './qrcode.js';
 import { MultiCamSync, normalizeRoomCode, roleDisplayName } from './multi-cam-sync.js';
+import { MatchmakerEngine } from './matchmaker.js';
 
 const STORAGE_KEY = 'picklevision_prefs_v1';
 
@@ -25,6 +26,8 @@ class PickleVisionApp {
       teamAName: this.prefs.teamAName || '藍隊',
       teamBName: this.prefs.teamBName || '橘隊',
     });
+
+    this.matchmaker = new MatchmakerEngine(this.prefs.matchmaker || null);
 
     this.audio = new AudioFeedback();
     this.audio.soundEnabled = this.prefs.soundEnabled !== false;
@@ -81,6 +84,7 @@ class PickleVisionApp {
     this._cacheElements();
     this._bindEvents();
     this._syncControlsFromState();
+    this._renderMatchmaker();
     this._renderScoreboard(this.engine.getSnapshot());
     this._setSourceMode('sim');
     this._checkUrlAutoJoin();
@@ -110,6 +114,7 @@ class PickleVisionApp {
         actionMode: this.actionMode,
         borderlineConfirm: this.borderlineConfirm,
         courtQuad: this.vision.courtQuad,
+        matchmaker: this.matchmaker.toJSON(),
         visionConfig: {
           coverageMode: this.vision.config.coverageMode,
           ballTrackingEnabled: this.vision.config.ballTrackingEnabled,
@@ -134,6 +139,7 @@ class PickleVisionApp {
     const $ = (id) => document.getElementById(id);
     this.el = {
       // Topbar
+      btnJumpMatchmaker: $('btnJumpMatchmaker'),
       btnMultiCam: $('btnMultiCam'),
       multiCamBtnText: $('multiCamBtnText'),
       btnWakeLock: $('btnWakeLock'),
@@ -169,6 +175,7 @@ class PickleVisionApp {
       officialCallout: $('officialCallout'),
       serviceCourtBadge: $('serviceCourtBadge'),
       matchStatusBanner: $('matchStatusBanner'),
+      btnQuickNextMatch: $('btnQuickNextMatch'),
       btnSwapSides: $('btnSwapSides'),
       btnSwitchServe: $('btnSwitchServe'),
       btnCycleServer: $('btnCycleServer'),
@@ -248,9 +255,43 @@ class PickleVisionApp {
       btnModeDoubles: $('btnModeDoubles'),
       btnModeSingles: $('btnModeSingles'),
       targetButtons: Array.from(document.querySelectorAll('[data-target]')),
+      inputCustomTarget: $('inputCustomTarget'),
       chkWinByTwo: $('chkWinByTwo'),
       logCount: $('logCount'),
       eventLog: $('eventLog'),
+
+      // Open-Play Matchmaker
+      matchmakerPanel: $('matchmakerPanel'),
+      mmStatActive: $('mmStatActive'),
+      mmStatSpread: $('mmStatSpread'),
+      mmStatCoverage: $('mmStatCoverage'),
+      mmCustomTarget: $('mmCustomTarget'),
+      inputPlayerNames: $('inputPlayerNames'),
+      btnAddPlayers: $('btnAddPlayers'),
+      btnDemoPlayers: $('btnDemoPlayers'),
+      chkWinRateBalance: $('chkWinRateBalance'),
+      chkAutoRecord: $('chkAutoRecord'),
+      btnDrawMatch: $('btnDrawMatch'),
+      btnApplyMatch: $('btnApplyMatch'),
+      btnUndoRecord: $('btnUndoRecord'),
+      mmModeHint: $('mmModeHint'),
+      currentMatchCard: $('currentMatchCard'),
+      mmMatchBadge: $('mmMatchBadge'),
+      mmMatchState: $('mmMatchState'),
+      mmTeamAPlayers: $('mmTeamAPlayers'),
+      mmTeamBPlayers: $('mmTeamBPlayers'),
+      mmTeamAWinRate: $('mmTeamAWinRate'),
+      mmTeamBWinRate: $('mmTeamBWinRate'),
+      mmRestingText: $('mmRestingText'),
+      btnRerollMatch: $('btnRerollMatch'),
+      btnRecordWinA: $('btnRecordWinA'),
+      btnRecordWinB: $('btnRecordWinB'),
+      btnResetStats: $('btnResetStats'),
+      btnClearRoster: $('btnClearRoster'),
+      mmRosterEmpty: $('mmRosterEmpty'),
+      mmRosterList: $('mmRosterList'),
+      mmHistoryCount: $('mmHistoryCount'),
+      mmHistoryList: $('mmHistoryList'),
 
       // LED Overlay
       ledOverlay: $('ledOverlay'),
@@ -326,6 +367,24 @@ class PickleVisionApp {
 
     // Subscribe to scoring engine updates
     this.engine.subscribe((snapshot, event) => {
+      if (
+        event?.type === 'match_win' &&
+        snapshot.winner &&
+        this.matchmaker.autoRecordOnFinish &&
+        this.matchmaker.currentMatch &&
+        !this.matchmaker.currentMatch.recorded &&
+        this.matchmaker.currentMatch.appliedToScoreboard
+      ) {
+        const rec = this.matchmaker.recordMatchResult(snapshot.winner, {
+          scoreA: snapshot.scores.A,
+          scoreB: snapshot.scores.B,
+        });
+        if (rec.ok) {
+          this._renderMatchmaker();
+          this._showToast('🏆 已自動記錄本場戰績與勝率！可一鍵配對下一場', false);
+        }
+      }
+
       this._renderScoreboard(snapshot);
       if (this.sync.role === 'host') {
         this.sync.broadcastScoreSnapshot(snapshot);
@@ -340,6 +399,13 @@ class PickleVisionApp {
     });
 
     // Topbar toggles
+    this.el.btnJumpMatchmaker.addEventListener('click', () => {
+      this.el.matchmakerPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (this.matchmaker.players.length === 0) {
+        setTimeout(() => this.el.inputPlayerNames.focus(), 350);
+      }
+    });
+    this.el.btnQuickNextMatch.addEventListener('click', () => this._quickNextMatchedGame());
     this.el.btnMultiCam.addEventListener('click', () => this._openMultiCamModal());
     this.el.btnSyncShowQr.addEventListener('click', () => this._openMultiCamModal());
     this.el.btnSyncLeaveBar.addEventListener('click', () => this.sync.leave());
@@ -593,16 +659,32 @@ class PickleVisionApp {
     });
 
     // Rules controls
-    this.el.btnModeDoubles.addEventListener('click', () => this.engine.configure({ mode: 'doubles' }));
-    this.el.btnModeSingles.addEventListener('click', () => this.engine.configure({ mode: 'singles' }));
+    this.el.btnModeDoubles.addEventListener('click', () => {
+      this.engine.configure({ mode: 'doubles' });
+      this._renderMatchmaker();
+    });
+    this.el.btnModeSingles.addEventListener('click', () => {
+      this.engine.configure({ mode: 'singles' });
+      this._renderMatchmaker();
+    });
     for (const btn of this.el.targetButtons) {
       btn.addEventListener('click', () => {
         this.engine.configure({ targetScore: Number(btn.dataset.target) });
       });
     }
+    const applyCustomTarget = (inputEl) => {
+      const next = normalizeTargetScore(inputEl.value, this.engine.state.targetScore);
+      inputEl.value = String(next);
+      this.engine.configure({ targetScore: next });
+    };
+    this.el.inputCustomTarget.addEventListener('change', () => applyCustomTarget(this.el.inputCustomTarget));
+    this.el.mmCustomTarget.addEventListener('change', () => applyCustomTarget(this.el.mmCustomTarget));
     this.el.chkWinByTwo.addEventListener('change', (e) => {
       this.engine.configure({ winByTwo: e.target.checked });
     });
+
+    // Open-Play Matchmaker Events
+    this._bindMatchmakerEvents();
 
     // Multi-Cam Modal Events
     this._bindMultiCamModalEvents();
@@ -1072,11 +1154,21 @@ class PickleVisionApp {
     this.el.matchStatusBanner.textContent = bannerText;
     this.el.matchStatusBanner.classList.toggle('is-win', isWin);
 
+    const neededForMode = snap.mode === 'singles' ? 2 : 4;
+    const activeCount = this.matchmaker.players.filter((p) => p.active).length;
+    this.el.btnQuickNextMatch.hidden = !(snap.winner && !isRemoteMirror && activeCount >= neededForMode);
+
     this.el.btnModeDoubles.classList.toggle('active', snap.mode === 'doubles');
     this.el.btnModeSingles.classList.toggle('active', snap.mode === 'singles');
     this.el.chkWinByTwo.checked = snap.winByTwo;
     for (const btn of this.el.targetButtons) {
       btn.classList.toggle('active', Number(btn.dataset.target) === snap.targetScore);
+    }
+    if (document.activeElement !== this.el.inputCustomTarget) {
+      this.el.inputCustomTarget.value = String(snap.targetScore);
+    }
+    if (document.activeElement !== this.el.mmCustomTarget) {
+      this.el.mmCustomTarget.value = String(snap.targetScore);
     }
 
     if (!isRemoteMirror && Array.isArray(snap.logs)) {
@@ -1127,6 +1219,293 @@ class PickleVisionApp {
     this.el.ledRightServe.textContent = `● ${serveLabel}`;
     if (!isRemoteMirror) {
       this.el.btnLedUndo.disabled = !snap.canUndo;
+    }
+  }
+
+  /* ========================================================================
+     Open-Play Fair Rotation & Win-Rate Balanced Matchmaker
+     ======================================================================== */
+  _bindMatchmakerEvents() {
+    this.el.btnAddPlayers.addEventListener('click', () => this._handleAddPlayers());
+    this.el.inputPlayerNames.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this._handleAddPlayers();
+      }
+    });
+
+    this.el.btnDemoPlayers.addEventListener('click', () => {
+      const res = this.matchmaker.addPlayers('小明 小美 阿華 大雄 小玉 阿傑');
+      this._renderMatchmaker();
+      this._renderScoreboard(this.engine.getSnapshot());
+      this._savePrefs();
+      if (res.added.length > 0) {
+        this._showToast(`已加入 ${res.added.length} 位範例球員，可直接按「自動隨機配對」`, false);
+      }
+    });
+
+    this.el.chkWinRateBalance.addEventListener('change', (e) => {
+      this.matchmaker.setBalanceByWinRate(e.target.checked);
+      // If there's an unstarted preview match, re-draw immediately to reflect new pairing rule
+      const cur = this.matchmaker.currentMatch;
+      if (cur && !cur.recorded && !cur.appliedToScoreboard) {
+        this.matchmaker.generateNextMatch({
+          mode: this.engine.state.mode,
+          balanceByWinRate: this.matchmaker.balanceByWinRate,
+        });
+      }
+      this._renderMatchmaker();
+      this._savePrefs();
+    });
+
+    this.el.chkAutoRecord.addEventListener('change', (e) => {
+      this.matchmaker.setAutoRecordOnFinish(e.target.checked);
+      this._savePrefs();
+    });
+
+    this.el.btnDrawMatch.addEventListener('click', () => this._handleDrawMatch(false));
+    this.el.btnRerollMatch.addEventListener('click', () => this._handleDrawMatch(true));
+    this.el.btnApplyMatch.addEventListener('click', () => this._handleApplyMatch());
+    this.el.btnRecordWinA.addEventListener('click', () => this._handleManualRecord('A'));
+    this.el.btnRecordWinB.addEventListener('click', () => this._handleManualRecord('B'));
+
+    this.el.btnUndoRecord.addEventListener('click', () => {
+      if (this.matchmaker.undoLastMatchRecord()) {
+        this._renderMatchmaker();
+        this._savePrefs();
+        this._showToast('已撤銷上一筆對戰戰績紀錄', false);
+      }
+    });
+
+    this.el.btnResetStats.addEventListener('click', () => {
+      if (this.matchmaker.players.length === 0) return;
+      this.matchmaker.resetStatsKeepPlayers();
+      this._renderMatchmaker();
+      this._savePrefs();
+      this._showToast('已重設所有球員場次與勝率（保留名單）', false);
+    });
+
+    this.el.btnClearRoster.addEventListener('click', () => {
+      if (this.matchmaker.players.length === 0) return;
+      this.matchmaker.clearAllPlayers();
+      this._renderMatchmaker();
+      this._renderScoreboard(this.engine.getSnapshot());
+      this._savePrefs();
+      this._showToast('已清空球員名單', false);
+    });
+  }
+
+  _handleAddPlayers() {
+    const raw = this.el.inputPlayerNames.value;
+    const res = this.matchmaker.addPlayers(raw);
+    this.el.inputPlayerNames.value = '';
+    this._renderMatchmaker();
+    this._renderScoreboard(this.engine.getSnapshot());
+    this._savePrefs();
+
+    if (res.added.length > 0) {
+      const skipNote = res.skipped.length > 0 ? `（略過重複 ${res.skipped.length} 人）` : '';
+      this._showToast(`已加入 ${res.added.length} 位球員${skipNote}`, false);
+    } else if (res.skipped.length > 0) {
+      this._showToast('輸入的名字已在名單中', false);
+    }
+  }
+
+  _handleDrawMatch(reroll = false) {
+    const res = this.matchmaker.generateNextMatch({
+      mode: this.engine.state.mode,
+      balanceByWinRate: this.matchmaker.balanceByWinRate,
+      avoidSameAsCurrent: reroll,
+    });
+    if (!res.ok) {
+      this._showToast(res.error, false);
+      return;
+    }
+    this._renderMatchmaker();
+    this._savePrefs();
+    const modeTag = res.match.balanceByWinRate ? '勝率平衡配對' : '公平輪轉配對';
+    this._showToast(`${modeTag}完成：${res.match.teamALabel} vs ${res.match.teamBLabel}`, false);
+  }
+
+  _handleApplyMatch() {
+    const m = this.matchmaker.currentMatch;
+    if (!m) return;
+    this.matchmaker.markCurrentApplied();
+    this.engine.resetMatch({
+      keepSides: false,
+      teamAName: m.teamALabel,
+      teamBName: m.teamBLabel,
+    });
+    this._renderMatchmaker();
+    this._savePrefs();
+    this._showToast(`已開局：${m.teamALabel} vs ${m.teamBLabel}（${this.engine.state.targetScore}分制）`, false);
+  }
+
+  _handleManualRecord(winnerTeam) {
+    const snap = this.engine.getSnapshot();
+    const res = this.matchmaker.recordMatchResult(winnerTeam, {
+      scoreA: snap.scores.A,
+      scoreB: snap.scores.B,
+    });
+    if (!res.ok) {
+      this._showToast(res.error, false);
+      return;
+    }
+    this._renderMatchmaker();
+    this._savePrefs();
+    const winLabel = winnerTeam === 'A' ? res.record.teamALabel : res.record.teamBLabel;
+    this._showToast(`🏆 已記錄 ${winLabel} 獲勝，場次與勝率已更新！`, false);
+  }
+
+  _quickNextMatchedGame() {
+    const snap = this.engine.getSnapshot();
+    if (
+      snap.winner &&
+      this.matchmaker.currentMatch &&
+      !this.matchmaker.currentMatch.recorded &&
+      this.matchmaker.currentMatch.appliedToScoreboard
+    ) {
+      this.matchmaker.recordMatchResult(snap.winner, {
+        scoreA: snap.scores.A,
+        scoreB: snap.scores.B,
+      });
+    }
+    const gen = this.matchmaker.generateNextMatch({
+      mode: snap.mode,
+      balanceByWinRate: this.matchmaker.balanceByWinRate,
+    });
+    if (!gen.ok) {
+      this._showToast(gen.error, false);
+      return;
+    }
+    this._handleApplyMatch();
+  }
+
+  _renderMatchmaker() {
+    const s = this.matchmaker.getStatsSummary();
+
+    this.el.mmStatActive.textContent = `上場 ${s.activeCount} / ${s.totalPlayers} 人`;
+    this.el.mmStatSpread.textContent = `場次差距 ${s.gameSpread} 場`;
+    this.el.mmStatCoverage.textContent = `隊友覆蓋 ${s.partnerCoveragePct}%`;
+
+    this.el.chkWinRateBalance.checked = s.balanceByWinRate;
+    this.el.chkAutoRecord.checked = s.autoRecordOnFinish;
+    this.el.btnUndoRecord.hidden = !s.canUndoRecord;
+    this.el.btnDemoPlayers.hidden = s.totalPlayers >= 4;
+
+    this.el.mmModeHint.textContent = s.balanceByWinRate
+      ? '目前已啟用「⚖️ 勝率平衡配對」：優先挑選場次最少的球員，並依勝率比例自動將高勝率與低勝率搭配成隊，讓雙方戰力更接近。'
+      : '目前為「公平隨機輪轉」：優先排場次最少的球員，盡量讓每個人打到一樣多的場次並與不同隊友搭檔。';
+
+    const m = s.currentMatch;
+    this.el.currentMatchCard.hidden = !m;
+    this.el.btnApplyMatch.disabled = !m || m.recorded;
+
+    if (m) {
+      this.el.mmMatchBadge.textContent = m.balanceByWinRate
+        ? '⚖️ 勝率平衡（高配低）'
+        : '🎲 公平隨機輪轉';
+      this.el.mmMatchBadge.classList.toggle('is-balanced', m.balanceByWinRate);
+
+      if (m.recorded) {
+        const winTxt = m.winner === 'A' ? '藍隊獲勝' : '橘隊獲勝';
+        this.el.mmMatchState.textContent = `✅ 已結算（${winTxt}）`;
+        this.el.mmMatchState.classList.add('is-done');
+      } else if (m.appliedToScoreboard) {
+        this.el.mmMatchState.textContent = '🔥 記分板對戰中';
+        this.el.mmMatchState.classList.remove('is-done');
+      } else {
+        this.el.mmMatchState.textContent = '待套用開局';
+        this.el.mmMatchState.classList.remove('is-done');
+      }
+
+      const renderTeamPills = (ids) =>
+        ids
+          .map((id) => {
+            const p = this.matchmaker.getPlayerById(id);
+            if (!p) return '';
+            const wrText = p.gamesPlayed > 0 ? `${Math.round((p.wins / p.gamesPlayed) * 100)}%` : '新';
+            return `<span class="mm-player-pill">${this._escapeHtml(p.name)} <small>${p.gamesPlayed}場 · ${wrText}</small></span>`;
+          })
+          .join('');
+
+      this.el.mmTeamAPlayers.innerHTML = renderTeamPills(m.teamA);
+      this.el.mmTeamBPlayers.innerHTML = renderTeamPills(m.teamB);
+      this.el.mmTeamAWinRate.textContent = `戰力指標 ${Math.round(m.teamAAvgWinRate * 100)}%`;
+      this.el.mmTeamBWinRate.textContent = `戰力指標 ${Math.round(m.teamBAvgWinRate * 100)}%`;
+      this.el.mmRestingText.textContent =
+        m.restingNames.length > 0 ? `本場輪休：${m.restingNames.join('、')}` : '本場輪休：全員上場';
+
+      this.el.btnRerollMatch.disabled = m.recorded;
+      this.el.btnRecordWinA.disabled = m.recorded;
+      this.el.btnRecordWinB.disabled = m.recorded;
+    }
+
+    // Roster table (sorted by active first, then win rate desc when balanced else games asc)
+    this.el.mmRosterEmpty.hidden = s.players.length > 0;
+    const sortedPlayers = [...s.players].sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      if (s.balanceByWinRate && a.effectiveWinRate !== b.effectiveWinRate) {
+        return b.effectiveWinRate - a.effectiveWinRate;
+      }
+      if (a.gamesPlayed !== b.gamesPlayed) return a.gamesPlayed - b.gamesPlayed;
+      return b.effectiveWinRate - a.effectiveWinRate;
+    });
+
+    this.el.mmRosterList.innerHTML = sortedPlayers
+      .map((p) => {
+        const wrLabel = p.winRatePct === null ? '—' : `${p.winRatePct}%`;
+        const fillPct = p.winRatePct === null ? 50 : p.winRatePct;
+        const fillClass =
+          p.winRatePct === null ? '' : p.winRatePct >= 60 ? 'is-high' : p.winRatePct <= 40 ? 'is-low' : '';
+        return `
+          <li class="mm-roster-item ${p.active ? '' : 'is-resting'}">
+            <input type="checkbox" data-mm-toggle="${p.id}" ${p.active ? 'checked' : ''} aria-label="切換 ${this._escapeHtml(p.name)} 上場狀態" />
+            <span class="mm-roster-name">${this._escapeHtml(p.name)}</span>
+            <span class="mm-roster-games">${p.gamesPlayed} 場</span>
+            <span class="mm-roster-wl">${p.wins}勝 ${p.losses}敗</span>
+            <div class="mm-wr-cell">
+              <span class="mm-wr-label">勝率 ${wrLabel}</span>
+              <div class="mm-wr-bar"><div class="mm-wr-fill ${fillClass}" style="width:${fillPct}%"></div></div>
+            </div>
+            <button class="mm-remove-btn" type="button" data-mm-remove="${p.id}" title="移除球員">✕</button>
+          </li>`;
+      })
+      .join('');
+
+    for (const chk of this.el.mmRosterList.querySelectorAll('[data-mm-toggle]')) {
+      chk.addEventListener('change', () => {
+        this.matchmaker.togglePlayerActive(chk.dataset.mmToggle);
+        this._renderMatchmaker();
+        this._renderScoreboard(this.engine.getSnapshot());
+        this._savePrefs();
+      });
+    }
+    for (const btn of this.el.mmRosterList.querySelectorAll('[data-mm-remove]')) {
+      btn.addEventListener('click', () => {
+        this.matchmaker.removePlayer(btn.dataset.mmRemove);
+        this._renderMatchmaker();
+        this._renderScoreboard(this.engine.getSnapshot());
+        this._savePrefs();
+      });
+    }
+
+    // Match history
+    this.el.mmHistoryCount.textContent = `${s.history.length} 場`;
+    if (s.history.length === 0) {
+      this.el.mmHistoryList.innerHTML = '<li class="peer-empty">尚未記錄對戰結果</li>';
+    } else {
+      this.el.mmHistoryList.innerHTML = s.history
+        .slice(0, 25)
+        .map((h) => {
+          const scoreTxt = h.scoreA !== null && h.scoreB !== null ? ` (${h.scoreA}:${h.scoreB})` : '';
+          const aMark = h.winner === 'A' ? ' 🏆' : '';
+          const bMark = h.winner === 'B' ? ' 🏆' : '';
+          const tagCls = h.balanceByWinRate ? 'src-gesture' : 'src-vision';
+          const tagTxt = h.balanceByWinRate ? '勝率' : '輪轉';
+          return `<li><span class="log-time">#${h.round} ${h.time}</span><span class="log-tag ${tagCls}">${tagTxt}</span><span>${this._escapeHtml(h.teamALabel)}${aMark} vs ${this._escapeHtml(h.teamBLabel)}${bMark}${scoreTxt}</span></li>`;
+        })
+        .join('');
     }
   }
 

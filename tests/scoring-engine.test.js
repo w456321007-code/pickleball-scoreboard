@@ -118,6 +118,29 @@ describe('PickleballScoringEngine — Doubles Official Rules', () => {
     assert.equal(res.snapshot.winner, 'A');
     assert.equal(res.snapshot.scores.A, 11);
   });
+
+  it('supports arbitrary custom target scores (1-99) and paired team names on resetMatch', () => {
+    const engine = new PickleballScoringEngine({ mode: 'doubles', targetScore: 7, winByTwo: true });
+    assert.equal(engine.getSnapshot().targetScore, 7);
+
+    // Score to 6-0 -> Game Point at 7-point game
+    for (let i = 0; i < 6; i++) engine.awardRallyToTeam('A');
+    assert.equal(engine.getSnapshot().gamePoint.isGamePoint, true);
+
+    // Score 7th point -> match won at 7-0!
+    const winRes = engine.awardRallyToTeam('A');
+    assert.equal(winRes.event.type, 'match_win');
+    assert.equal(winRes.snapshot.winner, 'A');
+    assert.equal(winRes.snapshot.scores.A, 7);
+
+    // Reconfigure to custom 5-point game & reset with paired team names
+    engine.configure({ targetScore: 5, winByTwo: false });
+    assert.equal(engine.getSnapshot().targetScore, 5);
+    engine.resetMatch({ teamAName: '小明 & 大雄', teamBName: '小美 & 阿華' });
+    assert.equal(engine.getSnapshot().teams.A.name, '小明 & 大雄');
+    assert.equal(engine.getSnapshot().teams.B.name, '小美 & 阿華');
+    assert.equal(engine.getSnapshot().scores.A, 0);
+  });
 });
 
 describe('PickleballScoringEngine — Singles Official Rules', () => {

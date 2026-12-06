@@ -14,6 +14,16 @@
 
 export const VALID_MODES = ['doubles', 'singles'];
 export const VALID_TARGETS = [11, 15, 21];
+export const PRESET_TARGETS = [7, 11, 15, 21];
+export const MIN_TARGET_SCORE = 1;
+export const MAX_TARGET_SCORE = 99;
+
+export function normalizeTargetScore(value, fallback = 11) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Math.floor(Number(value));
+  if (!Number.isFinite(num) || num < MIN_TARGET_SCORE) return fallback;
+  return Math.min(MAX_TARGET_SCORE, num);
+}
 
 const MAX_HISTORY = 200;
 const MAX_LOGS = 80;
@@ -48,7 +58,7 @@ export function oppositeSide(side) {
 export class PickleballScoringEngine {
   constructor(options = {}) {
     const mode = VALID_MODES.includes(options.mode) ? options.mode : 'doubles';
-    const targetScore = VALID_TARGETS.includes(options.targetScore) ? options.targetScore : 11;
+    const targetScore = normalizeTargetScore(options.targetScore, 11);
     const winByTwo = options.winByTwo !== undefined ? Boolean(options.winByTwo) : true;
     const startingServer = options.startingServer === 'B' ? 'B' : 'A';
 
@@ -438,7 +448,7 @@ export class PickleballScoringEngine {
 
   setTeamName(teamId, name) {
     if (teamId !== 'A' && teamId !== 'B') return;
-    const trimmed = String(name || '').trim().slice(0, 18);
+    const trimmed = String(name || '').trim().slice(0, 28);
     if (!trimmed || trimmed === this.state.teams[teamId].name) return;
     this.state.teams[teamId].name = trimmed;
     this._emit({ type: 'rename', teamId, summary: `隊伍更名為 ${trimmed}` });
@@ -446,7 +456,10 @@ export class PickleballScoringEngine {
 
   configure({ mode, targetScore, winByTwo } = {}) {
     const nextMode = VALID_MODES.includes(mode) ? mode : this.state.mode;
-    const nextTarget = VALID_TARGETS.includes(targetScore) ? targetScore : this.state.targetScore;
+    const nextTarget =
+      targetScore !== undefined
+        ? normalizeTargetScore(targetScore, this.state.targetScore)
+        : this.state.targetScore;
     const nextWinByTwo = winByTwo !== undefined ? Boolean(winByTwo) : this.state.winByTwo;
 
     const modeChanged = nextMode !== this.state.mode;
@@ -480,7 +493,7 @@ export class PickleballScoringEngine {
     return { changed: true, event, snapshot: this.getSnapshot() };
   }
 
-  resetMatch({ startingServer = 'A', keepSides = true } = {}) {
+  resetMatch({ startingServer = 'A', keepSides = true, teamAName = null, teamBName = null } = {}) {
     this._pushHistory();
     this.state.scores = { A: 0, B: 0 };
     this.state.servingTeam = startingServer === 'B' ? 'B' : 'A';
@@ -490,10 +503,25 @@ export class PickleballScoringEngine {
     if (!keepSides) {
       this.state.sides = { left: 'A', right: 'B' };
     }
+    if (teamAName) {
+      const a = String(teamAName).trim().slice(0, 28);
+      if (a) this.state.teams.A.name = a;
+    }
+    if (teamBName) {
+      const b = String(teamBName).trim().slice(0, 28);
+      if (b) this.state.teams.B.name = b;
+    }
 
-    const summary = `重新開局（${this.state.mode === 'doubles' ? '雙打 ' + this.getCallout() : '單打 ' + this.getCallout()}）`;
+    const matchupNote =
+      teamAName && teamBName
+        ? ` ${this.state.teams.A.name} vs ${this.state.teams.B.name}`
+        : '';
+    const summary = `重新開局${matchupNote}（${this.state.mode === 'doubles' ? '雙打 ' + this.getCallout() : '單打 ' + this.getCallout()}，${this.state.targetScore}分制）`;
     const event = { type: 'reset', summary, source: 'manual' };
-    event.speech = `重新開局，${this.buildSpeechAnnouncement(event)}`;
+    event.speech =
+      teamAName && teamBName
+        ? `新對戰開始，${this.state.teams.A.name}對決${this.state.teams.B.name}，${this.buildSpeechAnnouncement(event)}`
+        : `重新開局，${this.buildSpeechAnnouncement(event)}`;
     this._appendLog({ type: event.type, summary, source: 'manual' });
     this._emit(event);
     return { changed: true, event, snapshot: this.getSnapshot() };
